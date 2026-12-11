@@ -371,6 +371,55 @@ button.primary {
 }
 #touchBtns button.on { background: rgba(76, 194, 255, 0.3); border-color: var(--accent); }
 
+/* Telefon w poziomie (iPhone w landscape ma ok. 390-430 px wysokości).
+   Wcześniej chowaliśmy tu cały lewy i prawy blok HUD — razem z MINIMAPĄ,
+   przez co gracz na telefonie nie miał żadnej mapy ani nawigacji.
+   Teraz: lewy blok zostaje ukryty (ciąg widać na suwaku dotykowym, a flagi
+   dublują komunikaty), a prawy wraca — zmniejszony i przeniesiony pod
+   wysokościomierz w prawym górnym rogu. Środek ekranu i boki na wysokości
+   połowy zostają wolne dla przyrządów z instruments.js. */
 @media (max-height: 460px) {
-  .hud-left, .hud-right { display: none; }
+  .hud-left { display: none; }
+
+  /* Jedyne wolne miejsce na ekranie 844x390 to pasek u góry między busolą
+     a wysokościomierzem — boki na wysokości połowy zajmują przyrządy,
+     a dolne rogi sterowanie dotykowe. Dane nawigacyjne chowamy, bo kurs,
+     namiar i odległość do celu pokazuje busola z instruments.js. */
+  .hud-right {
+    top: calc(env(safe-area-inset-top) + 12px);
+    transform: none;
+    right: calc(env(safe-area-inset-right) + 116px);
+  }
+
+  .hud-right .nav { display: none; }
+
+  #minimap { width: 88px; height: 88px; }
+
+  /* Radiowysokościomierz (dobudowany z hud.js) rozpychał prawą kolumnę
+     w dół, aż wchodziła na busolę. Zostaje sam odczyt nad terenem —
+     wysokość terenu i tak wynika z różnicy obu liczb. */
+  .hud2-terrain { display: none; }
+  .hud2-ra { font-size: 13px; }
+
+  /* Ciaśniejsze taśmy prędkości i wysokości — inaczej prawa kolumna sięga
+     niżej niż górna krawędź przyrządów. */
+  .tape { padding: 4px 10px; }
+  .tape b { font-size: 20px; }
+
+  /* Przycisk wyciszenia ma style wpisane w znaczniku, więc nadpisujemy je
+     jawnie. W prawym górnym rogu leżał na busoli — przenosimy pod
+     prędkościomierz, gdzie jest wolne miejsce. */
+  #muteBtn {
+    top: calc(env(safe-area-inset-top) + 92px) !important;
+    right: auto !important;
+    left: calc(env(safe-area-inset-left) + 12px) !important;
+    width: 34px !important;
+    height: 34px !important;
+    font-size: 15px !important;
+  }
+}
+
+/* Bardzo niskie ekrany (starsze telefony) — mapa jeszcze mniejsza. */
+@media (max-height: 380px) {
+  #minimap { width: 72px; height: 72px; }
 }
