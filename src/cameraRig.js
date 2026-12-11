@@ -177,11 +177,26 @@ export function createCameraRig(camera) {
     setFov(FOV_BASE + (FOV_FAST - FOV_BASE) * f, dt, immediate);
   }
 
+  /* --- kamera kokpitu ---
+   * Stare 0.55 R / 0.45 noseLen wypadało 2 mm NAD poszyciem ówczesnego
+   * stożkowego dzioba — kadłub zasłaniał od 12 % (A380) do 20 % (B737) kadru.
+   * Po przebudowie dzioba na ogiwę punkt siedzi WEWNĄTRZ kabiny: nad podłogą
+   * (0.42 R) i tuż za owiewką kabiny (0.58 noseLen, owiewka obejmuje
+   * 0.30–0.80 noseLen). Poszycie jest wtedy odwrócone tyłem do kamery
+   * i odrzucane przez backface culling, więc w kadrze zostaje sam świat.
+   * Wartości dobrane tak, by mieściły się w obrysie ogiwy dla wszystkich
+   * trzech maszyn — patrz docs/naprawa-modeli.md.
+   */
+  const COCKPIT_EYE_Y = 0.42;   // [promienie kadłuba] wysokość oczu nad osią
+  const COCKPIT_EYE_Z = 0.58;   // [długości dzioba] od czubka w stronę ogona
+
   function updateCockpit(flight) {
     const B = spec.body;
     const q = aircraftQuaternion(flight);
 
-    _offset.set(0, B.radius * 0.55, -B.length / 2 + B.noseLen * 0.45).applyQuaternion(q);
+    _offset
+      .set(0, B.radius * COCKPIT_EYE_Y, -B.length / 2 + B.noseLen * COCKPIT_EYE_Z)
+      .applyQuaternion(q);
     pos.copy(aircraftPosition(flight)).add(_offset);
 
     // orientacja 1:1 z samolotem (ustawiana po zapisaniu pozycji kamery)

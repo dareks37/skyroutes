@@ -1,0 +1,74 @@
+# Automatyczne wdrożenie gry Sky Routes na GitHub Pages.
+#
+# Co robi: po każdym pushu do gałęzi `main` buduje grę i publikuje katalog
+# `dist/` pod adresem https://dareks37.github.io/skyroutes/
+#
+# WARUNEK KONIECZNY (jednorazowy, ręczny):
+#   Settings → Pages → „Build and deployment" → Source: GitHub Actions
+# Bez tego kroku ostatni etap („deploy") kończy się błędem uprawnień.
+# Szczegóły: docs/wdrozenie.md
+
+name: Wdrożenie na GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  # Pozwala odpalić wdrożenie ręcznie z zakładki Actions, bez nowego commita.
+  workflow_dispatch:
+
+# Uprawnienia żetonu GITHUB_TOKEN — minimum wymagane przez akcje Pages.
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Jedno wdrożenie naraz. `cancel-in-progress: false` — trwającej publikacji
+# nie przerywamy, bo GitHub Pages nie lubi porzuconych wdrożeń.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Budowanie paczki
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pobranie kodu
+        uses: actions/checkout@v7
+
+      - name: Instalacja Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Instalacja zależności
+        run: npm ci
+
+      - name: Budowanie gry
+        # PUBLIC_BASE mówi Vite, że strona stoi w podkatalogu /skyroutes/.
+        # Bez tego index.html odwoływałby się do /assets/... i dostawał 404.
+        # Wartość musi odpowiadać nazwie repozytorium.
+        env:
+          PUBLIC_BASE: /skyroutes/
+        run: npm run build
+
+      - name: Konfiguracja GitHub Pages
+        uses: actions/configure-pages@v6
+
+      - name: Wysłanie paczki
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+
+  deploy:
+    name: Publikacja
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Wdrożenie na GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

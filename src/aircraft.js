@@ -592,7 +592,8 @@ export function buildAircraftModel(spec) {
 
   // kopuła radaru — mały akcent na samym czubku ogiwy
   const radome = new THREE.Mesh(new THREE.SphereGeometry(B.radius * 0.07, 8, 5), materials.stripe);
-  radome.position.set(0, 0, -half + B.radius * 0.05);
+  // czubek kuli dokładnie na -body.length/2 — tam physics.js ma punkt „dziób"
+  radome.position.set(0, 0, -half + B.radius * 0.07);
   root.add(radome);
 
   /* --- okna, owiewka kabiny i pas malowania: płaty leżące na poszyciu --- */
@@ -727,18 +728,20 @@ export function buildAircraftModel(spec) {
     fin.position.set(ox - finThickness / 2, hstabY, finZ);
     root.add(fin);
 
-    // ster kierunku jako wąski pas przy krawędzi spływu
+    // Ster kierunku: wąski pas przy krawędzi spływu steru. Ujemny skos sprawia,
+    // że krawędź spływu steru pokrywa się z krawędzią spływu statecznika
+    // (u góry jest ona pochylona DO PRZODU) i nic nie wystaje poza kadłub.
     const rudder = buildFin(
       {
-        height: spec.fin.height * 0.86,
+        height: spec.fin.height * 0.88,
         chord: spec.fin.chord * 0.26,
-        sweep: finSweep * 0.86 + spec.fin.chord * 0.74,
+        sweep: -spec.fin.chord * 0.1084,
         thickness: finThickness * 1.08,
         tipFrac: 0.26,
       },
       materials.panel
     );
-    rudder.position.set(ox - finThickness * 0.54, hstabY, finZ);
+    rudder.position.set(ox - finThickness * 0.54, hstabY, finZ + spec.fin.chord * 0.74);
     root.add(rudder);
   }
 
