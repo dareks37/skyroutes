@@ -369,6 +369,16 @@ button.primary {
   min-width: 56px;
   background: rgba(6, 16, 28, 0.55);
 }
+
+/* Długie przytrzymanie przycisku (np. steru kierunku albo rewersu) wywoływało
+   zaznaczanie tekstu i systemowe menu kontekstowe — przeglądarka traktowała
+   to jak zaznaczanie treści. Sterowanie ma być sterowaniem, nie tekstem. */
+#touch,
+#touch * {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
 #touchBtns button.on { background: rgba(76, 194, 255, 0.3); border-color: var(--accent); }
 
 /* Telefon w poziomie (iPhone w landscape ma ok. 390-430 px wysokości).
@@ -422,4 +432,29 @@ button.primary {
 /* Bardzo niskie ekrany (starsze telefony) — mapa jeszcze mniejsza. */
 @media (max-height: 380px) {
   #minimap { width: 72px; height: 72px; }
+}
+
+/* Sterowanie dotykowe na telefonie w poziomie.
+   Dziewięć przycisków w dwóch kolumnach robiło wysoką, wąską kolumnę sięgającą
+   połowy ekranu. Trzy kolumny mieszczą je w kwadracie obok suwaka ciągu,
+   zostawiając wolny środek na komunikaty i widok z kabiny. */
+@media (max-height: 560px) {
+  #touchBtns {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 5px;
+    right: calc(env(safe-area-inset-right) + 86px);
+  }
+
+  #touchBtns button {
+    min-width: 50px;
+    font-size: 9px;
+    padding: 8px 5px;
+    border-radius: 8px;
+  }
+
+  /* Drążek i suwak bliżej krawędzi — każdy odzyskany piksel w środku
+     ekranu to kawałek widoku na pas. */
+  #stick { width: 112px; height: 112px; }
+  #stickKnob { width: 46px; height: 46px; margin: -23px 0 0 -23px; }
+  #throttle { width: 50px; height: 136px; }
 }
