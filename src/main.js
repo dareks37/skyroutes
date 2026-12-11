@@ -438,6 +438,56 @@ try {
 pwa.register();         // w trybie dev pomijane automatycznie
 pwa.installPromptUi();  // dyskretny baner „Dodaj do ekranu głównego"
 
+/* Przycisk instalacji w menu.
+ *
+ * Baner z `installPromptUi()` zapamiętuje zamknięcie na stałe, a Chrome po
+ * odinstalowaniu aplikacji wycisza własną propozycję na kilka miesięcy.
+ * Gracz zostawał wtedy bez żadnej drogi do wersji offline. Ten przycisk jest
+ * zawsze w menu i nie zależy od żadnego z tych stanów. */
+(function konfigurujPrzyciskInstalacji() {
+  const btn = document.getElementById('installBtn');
+  const hint = document.getElementById('installHint');
+  if (!btn || !hint) return;
+
+  const iOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '') && !window.MSStream;
+  const dotyk = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+
+  function odswiez() {
+    if (pwa.isStandalone) {           // już uruchomione jako aplikacja
+      btn.classList.add('hidden');
+      hint.classList.add('hidden');
+      return;
+    }
+    if (pwa.canInstall) {             // Android/Chrome: instalacja jednym kliknięciem
+      btn.classList.remove('hidden');
+      hint.classList.add('hidden');
+    } else if (dotyk) {               // iOS albo wyciszona propozycja — instrukcja ręczna
+      btn.classList.add('hidden');
+      hint.classList.remove('hidden');
+      hint.textContent = iOS
+        ? 'Aby grać offline: dotknij dolnej krawędzi ekranu, wybierz Udostępnij, a potem „Do ekranu głównego”.'
+        : 'Aby grać offline: menu przeglądarki (⋮) → „Zainstaluj aplikację” lub „Dodaj do ekranu głównego”.';
+    } else {
+      btn.classList.add('hidden');
+      hint.classList.add('hidden');
+    }
+  }
+
+  btn.addEventListener('click', async () => {
+    const ok = await pwa.promptInstall();
+    if (!ok) {
+      hint.classList.remove('hidden');
+      hint.textContent = 'Przeglądarka odmówiła. Spróbuj z menu (⋮) → „Zainstaluj aplikację”.';
+    }
+    odswiez();
+  });
+
+  pwa.onUpdateAvailable(odswiez); // odświeża się też, gdy zmieni się stan instalacji
+  window.addEventListener('appinstalled', odswiez);
+  odswiez();
+  setTimeout(odswiez, 1500);      // `beforeinstallprompt` bywa opóźnione
+})();
+
 // Nowa wersja gry czeka — podmieniamy ją dopiero poza lotem, żeby
 // przeładowanie strony nie urwało podejścia do lądowania.
 let aktualizacjaCzeka = false;

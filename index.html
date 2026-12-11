@@ -45,6 +45,14 @@
       <p class="tagline">Wystartuj, przeleć trasę, wyląduj.
         <span id="buildStamp" style="opacity:.45; font-size:11px; letter-spacing:0;"></span></p>
 
+      <!-- Instalacja na telefonie. Zawsze dostępna w menu, niezależnie od tego,
+           czy gracz zamknął wcześniej baner — tamten stan zapisuje się na stałe,
+           a to jest jedyna pewna droga do wersji offline. -->
+      <button id="installBtn" class="hidden" style="width:100%; margin-top:14px;">
+        📲 <span id="installLabel">Zainstaluj na telefonie (działa offline)</span>
+      </button>
+      <p id="installHint" class="hint hidden" style="margin-top:8px;"></p>
+
       <h2>1. Wybierz samolot</h2>
       <div id="planePicker" class="picker"></div>
 
