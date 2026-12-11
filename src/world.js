@@ -658,11 +658,16 @@ function buildWater(seaDepthTex, n, lowQuality) {
     opacity: 0.85,
     depthWrite: false,
     dithering: true,
-    // Zabezpieczenie na wypadek bufora o gorszej precyzji, niż zakładamy:
-    // przesuwa taflę o 16 najmłodszych bitów bufora w stronę kamery, czyli
-    // dokładnie o szerokość pasma nierozróżnialności na danym dystansie.
-    // Skutek uboczny (woda „wchodzi" o ułamek metra na plażę) jest niewidoczny,
-    // bo tam alfa i tak jest wygaszona do zera.
+    // Przesuwa taflę o 16 najmłodszych bitów bufora w stronę kamery, czyli
+    // dokładnie o szesnastokrotność pasma nierozróżnialności na danym dystansie
+    // (obie wielkości skalują się jak z^2/near, więc zapas jest STAŁY).
+    // Skutek uboczny — woda „wchodzi" o ułamek metra na plażę — jest niewidoczny,
+    // bo tam alfa i tak jest wygaszona do zera przez mapę głębin.
+    //
+    // UWAGA: przy `logarithmicDepthBuffer: true` (main.js) shader zapisuje
+    // gl_FragDepth, co wg specyfikacji ODRZUCA przesunięcie wielokąta — poniższe
+    // jest wtedy martwe. Zostaje świadomie jako zabezpieczenie na wypadek
+    // wyłączenia tamtej flagi na słabszych telefonach; nic nie kosztuje.
     polygonOffset: true,
     polygonOffsetFactor: 0,
     polygonOffsetUnits: -16,
@@ -795,11 +800,20 @@ function buildHorizonSkirt(heights, n) {
   const seg = n - 1;
   const half = WORLD_SIZE / 2;
 
-  // obchód brzegu siatki zgodnie z ruchem wskazówek: 4 * seg punktów
+  // obchód brzegu siatki zgodnie z ruchem wskazówek: 4 * seg punktów.
+  // Zapisujemy też NACHYLENIE brzegowego wierzchołka — terrainColor() bierze
+  // je pod uwagę (strome zbocza robią się skaliste), więc bez tego obręcz 0
+  // mogłaby mieć inny kolor niż przylegający do niej trójkąt terenu.
+  const step = WORLD_SIZE / seg;
   const border = [];
   const push = (ix, iy) => {
     const w = _vertexToWorld(ix, iy, seg);
-    border.push({ x: w.x, z: w.z, h: heights[iy * n + ix] });
+    const xl = heights[iy * n + Math.max(0, ix - 1)];
+    const xr = heights[iy * n + Math.min(n - 1, ix + 1)];
+    const zl = heights[Math.max(0, iy - 1) * n + ix];
+    const zr = heights[Math.min(n - 1, iy + 1) * n + ix];
+    const slope = Math.hypot((xr - xl) / (2 * step), (zr - zl) / (2 * step));
+    border.push({ x: w.x, z: w.z, h: heights[iy * n + ix], slope });
   };
   for (let ix = 0; ix < seg; ix++) push(ix, 0);
   for (let iy = 0; iy < seg; iy++) push(seg, iy);
@@ -827,7 +841,9 @@ function buildHorizonSkirt(heights, n) {
       if (h < SEA_LEVEL) {
         c.setRGB(0.19, 0.24, 0.26, THREE.SRGBColorSpace); // dno — i tak pod wodą
       } else {
-        const t = terrainColor(h, 0.12);
+        // obręcz 0 dziedziczy nachylenie brzegu (szczelny szew barwy),
+        // dalsze są coraz bardziej płaskie, bo to równina schodząca do morza
+        const t = terrainColor(h, r === 0 ? b.slope : b.slope * ring.k);
         c.setRGB(t[0], t[1], t[2], THREE.SRGBColorSpace);
       }
       col[o] = c.r;
@@ -857,7 +873,9 @@ function buildHorizonSkirt(heights, n) {
 
   const mesh = new THREE.Mesh(
     geo,
-    new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide })
+    // flatShading jak w terenie — gdyby pierścień był cieniowany gładko,
+    // na szwie widać by było przeskok z fasetek na gradient
+    new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true, side: THREE.DoubleSide })
   );
   mesh.name = 'horizonSkirt';
   return mesh;

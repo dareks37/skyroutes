@@ -321,7 +321,14 @@ const scene = new THREE.Scene();
 /* ------------------------------------------------------------------ */
 
 /**
- * Rozdzielczość bufora głębokości na dystansie z to w przybliżeniu
+ * UWAGA NA ZALEŻNOŚĆ OD FLAGI WYŻEJ: przy `logarithmicDepthBuffer: true`
+ * rozdzielczość głębokości NIE zależy od `near` (three liczy ją jako
+ * log2(1 + w) / log2(far + 1)), więc poniższy dobór jest wtedy neutralny
+ * wydajnościowo i nic nie kosztuje. Staje się jednak PIERWSZĄ LINIĄ OBRONY
+ * w chwili, gdy ktoś przestawi tamtą flagę na `!isTouchDevice` — co komentarz
+ * przy niej wprost dopuszcza na słabszych telefonach. Dlatego zostaje.
+ *
+ * Dla zwykłego bufora rozdzielczość na dystansie z to w przybliżeniu
  *   dz = z^2 / near * 2^-bity,
  * czyli zysk jest WPROST PROPORCJONALNY do `near`. Przy pierwotnym near = 1 m
  * i buforze 24-bitowym na 10 km nierozróżnialne były powierzchnie bliższe sobie
