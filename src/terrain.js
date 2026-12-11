@@ -42,6 +42,12 @@ function smoothstep(edge0, edge1, x) {
   return smoothstep01(t);
 }
 
+/** Gładkie okno o zwartym nośniku: 1 w środku, 0 dla |d| >= r, zero pochodnej na brzegach. */
+function bump(d, r) {
+  const t = 1 - (d * d) / (r * r);
+  return t <= 0 ? 0 : t * t;
+}
+
 /* ------------------------------------------------------------------ */
 /*  UKSZTAŁTOWANIE TERENU — fragment Polski w skali odległości 1:3     */
 /* ------------------------------------------------------------------ */
@@ -55,6 +61,34 @@ function smoothstep(edge0, edge1, x) {
  */
 export const WORLD_SIZE = 130000;
 export const SEA_LEVEL = 0;
+
+/**
+ * Liczba segmentów siatki terenu na bok mapy.
+ *
+ * ⚠ world.js buduje teren z tej samej stałej (import), więc fizyka i obraz
+ * zawsze liczą ten sam trójkąt. Nie duplikować tej wartości w innych plikach.
+ *
+ * Powód istnienia tej stałej: world.js buduje teren jako PlaneGeometry
+ * o skończonej liczbie segmentów. Wysokości wierzchołków biorą się
+ * z `terrainHeight()`, ale POMIĘDZY wierzchołkami renderowany jest płaski
+ * trójkąt — nie gładka funkcja. Fizyka musi pytać dokładnie o ten trójkąt.
+ *
+ * DOBÓR LICZBY: przy boku 90 km i 320 segmentach komórka miała 281 m.
+ * Po powiększeniu mapy do 130 km te same 320 segmentów dawały 406 m, czyli
+ * poniżej progu Nyquista dla najdrobniejszej oktawy szumu (fala 900 m) —
+ * detal zamieniał się w przypadkowy szum wierzchołków, a wąskie formy
+ * (mierzeja Helska 350-1000 m, koryto Wisły 700 m) gubiły się między
+ * wierzchołkami. 448 segmentów przywraca komórkę 290 m, czyli rozdzielczość
+ * sprzed powiększenia mapy. Koszt: 401 408 trójkątów zamiast 204 800
+ * w jednym statycznym buforze (ok. 12 MB VRAM) i ok. 0,15 s budowy siatki
+ * na desktopie — teren powstaje raz, przy starcie, więc na telefonie
+ * odbija się to na czasie ładowania, a nie na liczbie klatek.
+ */
+export const TERRAIN_SEGMENTS = 448;
+
+const TERRAIN_STEP = WORLD_SIZE / TERRAIN_SEGMENTS; // bok komórki ≈ 290 m
+const TERRAIN_HALF = WORLD_SIZE / 2;
+const VERTS_PER_ROW = TERRAIN_SEGMENTS + 1;
 
 /* ---------- projekcja: świat gry -> stopnie geograficzne ----------
  * Odwrotność wzorów użytych w airports.js. Potrzebna, żeby rozmieszczać
@@ -71,42 +105,88 @@ export function geoToWorld(lat, lon) {
 }
 
 /* ---------- linia brzegowa Bałtyku ----------
- * Brzeg biegnie z grubsza równoleżnikowo, a w okolicy Gdańska wcina się
- * w ląd Zatoką Gdańską. Modelujemy go jako „z brzegu w funkcji x”:
- * im mniejsze z, tym dalej na północ, więc morze jest tam, gdzie
- * z < zBrzegu(x).                                                   */
-const COAST_BASE = geoToWorld(54.72, PROJ_LON0).z; // otwarte morze na zachodzie
-const BAY_CENTER_X = geoToWorld(54.5, 18.75).x;    // oś Zatoki Gdańskiej
+ * Brzeg biegnie z grubsza równoleżnikowo, a na wschód od mierzei wcina się
+ * w ląd Zatoką Gdańską. Modelujemy go jako „z brzegu w funkcji x”: im mniejsze
+ * z, tym dalej na północ, więc morze jest tam, gdzie z < coastZ(x).
+ *
+ * CELOWE ODSTĘPSTWO OD GEOGRAFII. Prawdziwy brzeg otwartego morza leży na
+ * 54,72°N, czyli 63,7 km na północ od środka mapy — a mapa kończy się na
+ * 65 km. Zostałby pasek wody szeroki na 1,3 km (1,8 % powierzchni) i żadnego
+ * „otwartego Bałtyku” do oglądania. Drugi problem jest twardszy: przy skali
+ * odległości 1:3 Zatoka Gdańska podchodziłaby na 2,6 km pod próg EPGD, czyli
+ * lotnisko stałoby na plaży. Dlatego linię brzegową przesuwamy na południe
+ * (ok. 54,51°N → 56 km na północ od środka), a w pobliżu lotnisk odsuwamy ją
+ * z powrotem na północ (patrz COAST_GUARDS) tak, żeby każde miało wokół
+ * siebie kilka kilometrów suchego lądu.
+ */
+const COAST_BASE = -56000;          // bazowa linia brzegowa otwartego morza
+const COAST_NOISE_AMP = 2100;       // ± tyle faluje brzeg wzdłuż osi x
+const BAY_CENTER_X = 6500;          // oś Zatoki Gdańskiej (ujście Wisły)
+const BAY_RADIUS = 20000;           // zasięg wcięcia zatoki wzdłuż osi x
+const BAY_DEPTH = 4500;             // jak głęboko zatoka wcina się w ląd
+
+/**
+ * Minimalna odległość linii brzegowej od lotniska. Fizyka nie pozwala
+ * wylądować na zboczu, a gracz podchodzący nad wodę musi mieć pod sobą ląd
+ * już kilka kilometrów przed progiem — stąd 6 km, z zapasem ponad wymagane 5.
+ */
+const COAST_CLEARANCE = 6000;
+/** Szerokość (wzdłuż osi x) wygięcia brzegu wymuszonego przez jedno lotnisko. */
+const COAST_GUARD_SPAN = 14000;
+
+/** Najdalej na południe, dokąd w ogóle może sięgnąć linia brzegowa. */
+const COAST_SOUTHMOST = COAST_BASE + COAST_NOISE_AMP + BAY_DEPTH;
+
+/**
+ * Lotniska, które realnie wypychają brzeg na północ. Liczymy je raz, z AIRPORTS,
+ * więc dołożenie kolejnego lotniska nad morzem (Gdynia, Malbork…) samo
+ * odsunie od niego wodę. Lotniska z głębi lądu odpadają od razu — ich warunek
+ * i tak nigdy nie byłby wiążący.
+ */
+const COAST_GUARDS = AIRPORTS.filter((ap) => ap.z - COAST_CLEARANCE < COAST_SOUTHMOST).map((ap) => ({
+  x: ap.x,
+  limit: ap.z - COAST_CLEARANCE,
+}));
 
 function coastZ(x) {
   // podstawowy przebieg brzegu + łagodne wygięcia
-  let zc = COAST_BASE + (fbm(x / 26000 + 4.3, 0.37, 2) - 0.5) * 5200;
+  let zc = COAST_BASE + (fbm(x / 26000 + 4.3, 0.37, 2) - 0.5) * 2 * COAST_NOISE_AMP;
 
-  // Zatoka Gdańska — wcięcie w ląd na wschód od Półwyspu Helskiego
-  const dBay = (x - BAY_CENTER_X) / 17000;
-  zc += Math.exp(-dBay * dBay) * 11500;
+  // Zatoka Gdańska — wcięcie w ląd na wschód od mierzei
+  zc += bump(x - BAY_CENTER_X, BAY_RADIUS) * BAY_DEPTH;
+
+  // odsunięcie wody od lotnisk (tylko na północ, nigdy w drugą stronę)
+  for (const g of COAST_GUARDS) {
+    if (g.limit >= zc) continue;
+    const w = bump(x - g.x, COAST_GUARD_SPAN);
+    if (w > 0) zc += (g.limit - zc) * w;
+  }
 
   return zc;
 }
 
 /**
- * Półwysep Helski — wąska mierzeja odcinająca zatokę od otwartego morza.
+ * Mierzeja Helska — wąski wał piasku odcinający zatokę od otwartego morza.
+ * Nasada przylega do brzegu na zachodzie, końcówka wygina się ku wschodowi
+ * i północy, tak jak prawdziwy Hel (w skali 1:3 ma ok. 13 km zamiast 35).
  * Zwraca 0..1: jak bardzo dany punkt leży na mierzei.
  */
+const HEL_BASE_X = -17500;
+const HEL_BASE_Z = -55500;
+const HEL_SPAN = 13000;
+
 function helSpit(x, z) {
-  const start = geoToWorld(54.6, 18.46); // nasada półwyspu
-  const t = (x - start.x) / 11000;       // wzdłuż osi, 0 = nasada
+  const t = (x - HEL_BASE_X) / HEL_SPAN; // wzdłuż osi, 0 = nasada
   if (t < -0.15 || t > 1.15) return 0;
-  // oś półwyspu wygina się ku północnemu wschodowi
-  const axisZ = start.z - t * 9200 - Math.sin(t * 2.1) * 1400;
-  const width = 900 - t * 320;           // zwęża się ku końcówce
-  const d = Math.abs(z - axisZ) / Math.max(260, width);
-  return Math.max(0, 1 - d * d);
+  const axisZ = HEL_BASE_Z - t * 5000 - Math.sin(t * 2.2) * 900;
+  const width = 1000 - t * 620; // zwęża się ku końcówce
+  const d = Math.abs(z - axisZ) / width;
+  return d >= 1 ? 0 : 1 - d * d;
 }
 
 /* ---------- dolina Wisły ----------
  * Rzeka wchodzi na mapę od południowego wschodu, mija Warszawę i płynie
- * na północny zachód do ujścia pod Gdańskiem. Punkty węzłowe wzięte
+ * na północny zachód do ujścia w Zatoce Gdańskiej. Punkty węzłowe wzięte
  * z prawdziwych współrzędnych i przeliczone tą samą projekcją.       */
 const VISTULA = [
   geoToWorld(51.60, 21.45), // powyżej Warszawy (Dęblin)
@@ -117,31 +197,52 @@ const VISTULA = [
   geoToWorld(53.05, 18.60), // Toruń
   geoToWorld(53.50, 18.75), // Chełmno
   geoToWorld(54.10, 18.90), // Tczew
-  geoToWorld(54.35, 18.95), // ujście
+  geoToWorld(54.45, 18.95), // ujście — już w strefie przybrzeżnej zatoki
 ];
 
-/** Odległość punktu od łamanej Wisły (w metrach) oraz postęp wzdłuż biegu. */
-function vistulaDistance(x, z) {
-  let best = Infinity;
-  let bestT = 0;
-  for (let i = 0; i < VISTULA.length - 1; i++) {
-    const a = VISTULA[i];
-    const b = VISTULA[i + 1];
-    const dx = b.x - a.x;
-    const dz = b.z - a.z;
-    const len2 = dx * dx + dz * dz;
-    let t = len2 > 0 ? ((x - a.x) * dx + (z - a.z) * dz) / len2 : 0;
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-    const px = a.x + dx * t;
-    const pz = a.z + dz * t;
-    const d = Math.hypot(x - px, z - pz);
-    if (d < best) {
-      best = d;
-      bestT = (i + t) / (VISTULA.length - 1);
-    }
-  }
-  return { d: best, t: bestT };
+/** Zasięg obniżenia doliny od osi rzeki (m) — poza nim Wisła nie wpływa na teren. */
+const VALLEY_R = 9000;
+const VALLEY_R2 = VALLEY_R * VALLEY_R;
+
+/**
+ * Odcinki Wisły policzone RAZ, razem z prostokątami otaczającymi.
+ * Wersja naiwna liczyła dla każdego zapytania o teren rzut na wszystkie
+ * osiem odcinków — a `terrainHeight()` jest wołane kilkanaście razy na krok
+ * fizyki i 200 tys. razy przy budowie siatki. Prostokąt rozszerzony o VALLEY_R
+ * odrzuca odcinek czterema porównaniami i nie gubi żadnego bliższego niż
+ * VALLEY_R, bo taki punkt musi leżeć w tym prostokącie.
+ */
+const VISTULA_SEGS = [];
+const VISTULA_BOX = { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity };
+for (let i = 0; i < VISTULA.length - 1; i++) {
+  const a = VISTULA[i];
+  const b = VISTULA[i + 1];
+  const dx = b.x - a.x;
+  const dz = b.z - a.z;
+  const len2 = dx * dx + dz * dz;
+  const seg = {
+    ax: a.x,
+    az: a.z,
+    dx,
+    dz,
+    inv: len2 > 0 ? 1 / len2 : 0,
+    t0: i / (VISTULA.length - 1),
+    dt: 1 / (VISTULA.length - 1),
+    minX: Math.min(a.x, b.x) - VALLEY_R,
+    maxX: Math.max(a.x, b.x) + VALLEY_R,
+    minZ: Math.min(a.z, b.z) - VALLEY_R,
+    maxZ: Math.max(a.z, b.z) + VALLEY_R,
+  };
+  VISTULA_SEGS.push(seg);
+  VISTULA_BOX.minX = Math.min(VISTULA_BOX.minX, seg.minX);
+  VISTULA_BOX.maxX = Math.max(VISTULA_BOX.maxX, seg.maxX);
+  VISTULA_BOX.minZ = Math.min(VISTULA_BOX.minZ, seg.minZ);
+  VISTULA_BOX.maxZ = Math.max(VISTULA_BOX.maxZ, seg.maxZ);
 }
+
+/* ---------- wysoczyzny — środki liczone raz, poza gorącą pętlą ---------- */
+const KASZUBY = geoToWorld(54.15, 18.05);
+const MAZURY = geoToWorld(53.75, 20.90);
 
 /* ---------- jeziora ---------- */
 const LAKES = [
@@ -150,7 +251,66 @@ const LAKES = [
   { p: geoToWorld(54.03, 18.10), r: 1400, depth: 16 }, // jeziora kaszubskie
   { p: geoToWorld(53.72, 17.55), r: 1200, depth: 13 },
   { p: geoToWorld(53.60, 20.60), r: 1700, depth: 12 }, // pojezierze mazurskie
-];
+].map((l) => ({ x: l.p.x, z: l.p.z, inner: l.r * 0.7, outer: l.r * 1.8, outer2: (l.r * 1.8) ** 2, depth: l.depth }));
+
+/* ---------- płyty lotnisk ----------
+ * Pas startowy MUSI być idealnie poziomy: physics.js uznaje nachylenie
+ * powyżej 6° za zbocze i melduje katastrofę, więc pochyły pas to lotnisko,
+ * na którym nie da się wylądować.
+ *
+ * Trzy warunki, których pilnuje poniższa inicjalizacja:
+ *  1. Rdzeń płyty (pełne wypłaszczenie) obejmuje CAŁY pas z zapasem na
+ *     komórkę siatki. Wysokość renderowanego trójkąta bierze się z jego
+ *     wierzchołków, a te leżą do 1,42 komórki od progu — gdyby choć jeden
+ *     wypadł poza rdzeń, próg dostałby nachylenie.
+ *  2. Rdzenie dwóch lotnisk nie zachodzą na siebie (inaczej nie wiadomo,
+ *     która elewacja wygrywa).
+ *  3. Strefa przejściowa jednego lotniska nie sięga rdzenia drugiego.
+ *     Bez tego dołożenie np. Gdyni 7 km od Gdańska przechyliłoby pas EPGD:
+ *     północny próg zostałby ściągnięty ku elewacji sąsiada.
+ */
+const PAD_MARGIN = TERRAIN_STEP * 1.5 + 150;
+const PAD_OUTER_K = 2.6; // ile razy strefa przejściowa jest większa od rdzenia
+
+const AIRPORT_PADS = (() => {
+  const pads = AIRPORTS.map((ap) => ({
+    x: ap.x,
+    z: ap.z,
+    e: ap.elevation,
+    inner: Math.max(ap.flatRadius || 0, (ap.runwayLength || 0) / 2 + PAD_MARGIN),
+  }));
+
+  for (let i = 0; i < pads.length; i++) {
+    for (let j = i + 1; j < pads.length; j++) {
+      const d = Math.sqrt((pads[i].x - pads[j].x) ** 2 + (pads[i].z - pads[j].z) ** 2);
+      const sum = pads[i].inner + pads[j].inner;
+      // dwa lotniska bliżej niż suma rdzeni: ścieśniamy oba proporcjonalnie.
+      // Przy sensownych danych to się nie zdarza (wymagałoby lotnisk w odległości
+      // mniejszej niż ich własne pasy), ale lepiej mieć ciągły teren niż skok.
+      if (sum > d) {
+        const k = (d * 0.98) / sum;
+        pads[i].inner *= k;
+        pads[j].inner *= k;
+      }
+    }
+  }
+
+  for (const p of pads) {
+    let outer = p.inner * PAD_OUTER_K;
+    for (const q of pads) {
+      if (q === p) continue;
+      const d = Math.sqrt((p.x - q.x) ** 2 + (p.z - q.z) ** 2);
+      outer = Math.min(outer, d - q.inner);
+    }
+    p.outer = Math.max(p.inner * 1.05, outer);
+    p.outer2 = p.outer * p.outer;
+    p.minX = p.x - p.outer;
+    p.maxX = p.x + p.outer;
+    p.minZ = p.z - p.outer;
+    p.maxZ = p.z + p.outer;
+  }
+  return pads;
+})();
 
 /**
  * Wysokość terenu w metrach dla punktu (x, z).
@@ -166,61 +326,109 @@ export function terrainHeight(x, z) {
   let h = 72 + (fbm(x / 21000 + 11.3, z / 21000 - 4.1, 3) - 0.5) * 95;
 
   /* --- Pojezierze Kaszubskie i Wysoczyzna Gdańska --- */
-  const kasz = geoToWorld(54.15, 18.05);
-  const dk = Math.hypot((x - kasz.x) / 15500, (z - kasz.z) / 12500);
-  h += Math.max(0, 1 - dk * dk) * 215 * (0.55 + fbm(x / 5200, z / 5200, 2) * 0.9);
+  const kx = (x - KASZUBY.x) / 15500;
+  const kz = (z - KASZUBY.z) / 12500;
+  const dk2 = kx * kx + kz * kz;
+  if (dk2 < 1) h += (1 - dk2) * 215 * (0.55 + fbm(x / 5200, z / 5200, 2) * 0.9);
 
   /* --- Pojezierze Mazurskie na północnym wschodzie --- */
-  const maz = geoToWorld(53.75, 20.90);
-  const dm = Math.hypot((x - maz.x) / 17000, (z - maz.z) / 13000);
-  h += Math.max(0, 1 - dm * dm) * 95 * (0.6 + fbm(x / 6100 + 3.1, z / 6100, 2) * 0.8);
+  const mx = (x - MAZURY.x) / 17000;
+  const mz = (z - MAZURY.z) / 13000;
+  const dm2 = mx * mx + mz * mz;
+  if (dm2 < 1) h += (1 - dm2) * 95 * (0.6 + fbm(x / 6100 + 3.1, z / 6100, 2) * 0.8);
 
   /* --- faktura w średniej i drobnej skali --- */
   h += (fbm(x / 3400 - 2.1, z / 3400 + 7.4, 3) - 0.5) * 42;
   h += (fbm(x / 900, z / 900, 2) - 0.5) * 11;
 
   /* --- dolina Wisły: szerokie obniżenie wzdłuż biegu rzeki --- */
-  const vis = vistulaDistance(x, z);
-  if (vis.d < 9000) {
-    const valley = 1 - smoothstep(1800, 9000, vis.d);
-    // w dolnym biegu dolina schodzi praktycznie do poziomu morza
-    const bedLevel = 58 * (1 - vis.t) + 2 * vis.t;
-    h = h * (1 - valley) + bedLevel * valley;
-    // samo koryto jeszcze niżej, żeby woda miała gdzie stanąć
-    if (vis.d < 700) h -= (1 - vis.d / 700) * 9;
+  if (x > VISTULA_BOX.minX && x < VISTULA_BOX.maxX && z > VISTULA_BOX.minZ && z < VISTULA_BOX.maxZ) {
+    let best2 = VALLEY_R2;
+    let bestT = 0;
+    for (const s of VISTULA_SEGS) {
+      if (x < s.minX || x > s.maxX || z < s.minZ || z > s.maxZ) continue;
+      let t = ((x - s.ax) * s.dx + (z - s.az) * s.dz) * s.inv;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const px = x - (s.ax + s.dx * t);
+      const pz = z - (s.az + s.dz * t);
+      const d2 = px * px + pz * pz;
+      if (d2 < best2) {
+        best2 = d2;
+        bestT = s.t0 + s.dt * t;
+      }
+    }
+    if (best2 < VALLEY_R2) {
+      const d = Math.sqrt(best2);
+      const valley = 1 - smoothstep(1800, VALLEY_R, d);
+      // w dolnym biegu dolina schodzi praktycznie do poziomu morza
+      const bedLevel = 58 * (1 - bestT) + 2 * bestT;
+      h = h * (1 - valley) + bedLevel * valley;
+      // samo koryto jeszcze niżej, żeby woda miała gdzie stanąć
+      if (d < 700) h -= (1 - d / 700) * 9;
+    }
   }
 
   /* --- jeziora --- */
   for (const lake of LAKES) {
-    const d = Math.hypot(x - lake.p.x, z - lake.p.z);
-    if (d < lake.r * 1.8) {
-      const t = 1 - smoothstep(lake.r * 0.7, lake.r * 1.8, d);
-      h = h * (1 - t) + (-lake.depth) * t;
+    const dx = x - lake.x;
+    const dz = z - lake.z;
+    const d2 = dx * dx + dz * dz;
+    if (d2 < lake.outer2) {
+      const t = 1 - smoothstep(lake.inner, lake.outer, Math.sqrt(d2));
+      h = h * (1 - t) + -lake.depth * t;
     }
   }
 
-  /* --- Bałtyk --- */
-  const zc = coastZ(x);
-  if (z < zc + 2600) {
-    // im dalej na północ od brzegu, tym głębiej; przy brzegu płycizna
-    const sea = smoothstep(zc + 2600, zc - 7000, z);
-    const depth = -6 - 150 * smoothstep(zc, zc - 26000, z);
-    h = h * (1 - sea) + depth * sea;
+  /* --- Bałtyk ---
+   * `s` to odległość na północ od linii brzegowej: s = 0 to sama woda przy
+   * plaży, s > 0 morze, s < 0 ląd. Profil jest liczony względem brzegu, więc
+   * linia wody wypada DOKŁADNIE tam, gdzie coastZ() ją stawia (poprzednia
+   * wersja mieszała ląd z głębią symetrycznie i woda pojawiała się dopiero
+   * 5 km dalej na północ, niż wynikało ze wzoru).                         */
+  const s = coastZ(x) - z;
+  if (s > -4500) {
+    const w = smoothstep(-4500, 500, s); // 0 = czysty ląd, 1 = czyste morze
+    const sea =
+      2 - 10 * smoothstep(0, 1200, s) - 140 * smoothstep(600, 24000, s);
+    h = h * (1 - w) + sea * w;
 
-    // Półwysep Helski wystaje ponad wodę
+    // mierzeja Helska wystaje ponad wodę
     const hel = helSpit(x, z);
     if (hel > 0) h = h * (1 - hel) + (3 + hel * 7) * hel;
   }
 
   /* --- wypłaszczenie wokół lotnisk (musi być ostatnie) --- */
-  for (const ap of AIRPORTS) {
-    const d = Math.hypot(x - ap.x, z - ap.z);
-    const outer = ap.flatRadius * 2.6;
-    if (d < outer) {
-      const t = 1 - smoothstep(ap.flatRadius, outer, d);
-      h = h * (1 - t) + ap.elevation * t;
+  let padT = 0;
+  let padW = 0;
+  let padWE = 0;
+  let coreE = null;
+  let coreD = Infinity;
+  for (const p of AIRPORT_PADS) {
+    if (x < p.minX || x > p.maxX || z < p.minZ || z > p.maxZ) continue;
+    const dx = x - p.x;
+    const dz = z - p.z;
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= p.outer2) continue;
+    const d = Math.sqrt(d2);
+    if (d <= p.inner) {
+      // wewnątrz rdzenia: teren jest dokładnie na elewacji lotniska
+      if (d < coreD) {
+        coreD = d;
+        coreE = p.e;
+      }
+      continue;
     }
+    const t = 1 - smoothstep(p.inner, p.outer, d);
+    if (t <= 0) continue;
+    if (t > padT) padT = t;
+    // waga rośnie do nieskończoności przy krawędzi rdzenia, więc przejście
+    // do płaskiej płyty jest ciągłe także tam, gdzie dwie strefy się nakładają
+    const w = t / (1.000001 - t);
+    padW += w;
+    padWE += w * p.e;
   }
+  if (coreE !== null) return coreE;
+  if (padT > 0) h = h * (1 - padT) + (padWE / padW) * padT;
 
   return h;
 }
@@ -228,33 +436,18 @@ export function terrainHeight(x, z) {
 /* ---------- powierzchnia RENDEROWANA (siatka terenu) ---------- */
 
 /**
- * Liczba segmentów siatki terenu na bok mapy.
- *
- * ⚠ UWAGA — MUSI być identyczna z `TERRAIN_SEGMENTS` w world.js (funkcja
- * `buildTerrain`). Jeżeli ktoś zmieni jedną z tych wartości bez drugiej,
- * fizyka znów zacznie liczyć inny teren niż ten, który widzi gracz, i samolot
- * będzie przenikał przez góry albo lewitował nad szczytami.
- *
- * Powód istnienia tej stałej: world.js buduje teren jako PlaneGeometry
- * o skończonej liczbie segmentów. Wysokości wierzchołków biorą się
- * z `terrainHeight()`, ale POMIĘDZY wierzchołkami renderowany jest płaski
- * trójkąt — nie gładka funkcja. Fizyka musi pytać dokładnie o ten trójkąt.
- */
-export const TERRAIN_SEGMENTS = 320;
-
-const TERRAIN_STEP = WORLD_SIZE / TERRAIN_SEGMENTS; // bok komórki ≈ 281 m
-const TERRAIN_HALF = WORLD_SIZE / 2;
-const VERTS_PER_ROW = TERRAIN_SEGMENTS + 1;
-
-/**
  * Pamięć podręczna wysokości wierzchołków kraty. Kluczem jest indeks
  * wierzchołka (iz * VERTS_PER_ROW + ix), więc zbiór jest z natury ograniczony
- * do 321×321 ≈ 103 tys. wpisów — czyli tyle, ile liczy cała siatka terenu.
- * `terrainHeight()` to fbm z kilkoma oktawami, a kolizja wielopunktowa odpytuje
- * teren kilkanaście razy na krok fizyki — bez cache byłoby to zauważalnie drogie.
+ * do rozmiaru siatki. `terrainHeight()` to fbm z kilkoma oktawami, a kolizja
+ * wielopunktowa odpytuje teren kilkanaście razy na krok fizyki — bez cache
+ * byłoby to zauważalnie drogie.
+ *
+ * Limit jest tylko bezpiecznikiem pamięci: w praktyce samolot odwiedza
+ * ułamek kraty, a gdyby ktoś podniósł TERRAIN_SEGMENTS do absurdu, cache
+ * po prostu zacznie się czyścić zamiast rosnąć bez końca.
  */
 const _vertexCache = new Map();
-const VERTEX_CACHE_LIMIT = 150000; // bezpiecznik, gdyby ktoś podniósł segmenty
+const VERTEX_CACHE_LIMIT = Math.min(VERTS_PER_ROW * VERTS_PER_ROW, 160000);
 
 function vertexHeight(ix, iz) {
   const key = iz * VERTS_PER_ROW + ix;
