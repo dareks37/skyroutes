@@ -42,22 +42,177 @@ function smoothstep(edge0, edge1, x) {
   return smoothstep01(t);
 }
 
-/* ---------- ukształtowanie terenu ---------- */
+/* ------------------------------------------------------------------ */
+/*  UKSZTAŁTOWANIE TERENU — fragment Polski w skali odległości 1:3     */
+/* ------------------------------------------------------------------ */
 
-export const WORLD_SIZE = 90000; // bok mapy w metrach
+/**
+ * Bok mapy. Musi objąć wszystkie lotniska z zapasem: najdalszy punkt od
+ * środka to Gdańsk (z = −51,1 km), zaraz za nim Warszawa (x = +50,3 km).
+ * Przy boku 130 km połowa wynosi 65 km, czyli ok. 14 km zapasu za
+ * najdalszym lotniskiem — tyle, żeby nie było widać krawędzi świata
+ * podczas podejścia.
+ */
+export const WORLD_SIZE = 130000;
 export const SEA_LEVEL = 0;
 
-/** Wysokość terenu w metrach dla punktu (x, z). Lotniska są spłaszczone. */
+/* ---------- projekcja: świat gry -> stopnie geograficzne ----------
+ * Odwrotność wzorów użytych w airports.js. Potrzebna, żeby rozmieszczać
+ * elementy krajobrazu (brzeg morza, Wisła) według prawdziwych współrzędnych,
+ * a nie na oko. Skala 1:3 dotyczy wyłącznie odległości.            */
+const PROJ_LON0 = 18.753241;
+const PROJ_LAT0 = 52.988148;
+const PROJ_MX = 68130 / 3; // metrów świata na stopień długości
+const PROJ_MZ = 110400 / 3; // metrów świata na stopień szerokości
+
+/** Przelicza stopnie geograficzne na współrzędne świata gry. */
+export function geoToWorld(lat, lon) {
+  return { x: (lon - PROJ_LON0) * PROJ_MX, z: -(lat - PROJ_LAT0) * PROJ_MZ };
+}
+
+/* ---------- linia brzegowa Bałtyku ----------
+ * Brzeg biegnie z grubsza równoleżnikowo, a w okolicy Gdańska wcina się
+ * w ląd Zatoką Gdańską. Modelujemy go jako „z brzegu w funkcji x”:
+ * im mniejsze z, tym dalej na północ, więc morze jest tam, gdzie
+ * z < zBrzegu(x).                                                   */
+const COAST_BASE = geoToWorld(54.72, PROJ_LON0).z; // otwarte morze na zachodzie
+const BAY_CENTER_X = geoToWorld(54.5, 18.75).x;    // oś Zatoki Gdańskiej
+
+function coastZ(x) {
+  // podstawowy przebieg brzegu + łagodne wygięcia
+  let zc = COAST_BASE + (fbm(x / 26000 + 4.3, 0.37, 2) - 0.5) * 5200;
+
+  // Zatoka Gdańska — wcięcie w ląd na wschód od Półwyspu Helskiego
+  const dBay = (x - BAY_CENTER_X) / 17000;
+  zc += Math.exp(-dBay * dBay) * 11500;
+
+  return zc;
+}
+
+/**
+ * Półwysep Helski — wąska mierzeja odcinająca zatokę od otwartego morza.
+ * Zwraca 0..1: jak bardzo dany punkt leży na mierzei.
+ */
+function helSpit(x, z) {
+  const start = geoToWorld(54.6, 18.46); // nasada półwyspu
+  const t = (x - start.x) / 11000;       // wzdłuż osi, 0 = nasada
+  if (t < -0.15 || t > 1.15) return 0;
+  // oś półwyspu wygina się ku północnemu wschodowi
+  const axisZ = start.z - t * 9200 - Math.sin(t * 2.1) * 1400;
+  const width = 900 - t * 320;           // zwęża się ku końcówce
+  const d = Math.abs(z - axisZ) / Math.max(260, width);
+  return Math.max(0, 1 - d * d);
+}
+
+/* ---------- dolina Wisły ----------
+ * Rzeka wchodzi na mapę od południowego wschodu, mija Warszawę i płynie
+ * na północny zachód do ujścia pod Gdańskiem. Punkty węzłowe wzięte
+ * z prawdziwych współrzędnych i przeliczone tą samą projekcją.       */
+const VISTULA = [
+  geoToWorld(51.60, 21.45), // powyżej Warszawy (Dęblin)
+  geoToWorld(52.10, 21.10), // Warszawa od południa
+  geoToWorld(52.25, 20.95), // Warszawa — most
+  geoToWorld(52.45, 20.70), // ujście Narwi pod Modlinem
+  geoToWorld(52.75, 19.05), // Płock
+  geoToWorld(53.05, 18.60), // Toruń
+  geoToWorld(53.50, 18.75), // Chełmno
+  geoToWorld(54.10, 18.90), // Tczew
+  geoToWorld(54.35, 18.95), // ujście
+];
+
+/** Odległość punktu od łamanej Wisły (w metrach) oraz postęp wzdłuż biegu. */
+function vistulaDistance(x, z) {
+  let best = Infinity;
+  let bestT = 0;
+  for (let i = 0; i < VISTULA.length - 1; i++) {
+    const a = VISTULA[i];
+    const b = VISTULA[i + 1];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const len2 = dx * dx + dz * dz;
+    let t = len2 > 0 ? ((x - a.x) * dx + (z - a.z) * dz) / len2 : 0;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const px = a.x + dx * t;
+    const pz = a.z + dz * t;
+    const d = Math.hypot(x - px, z - pz);
+    if (d < best) {
+      best = d;
+      bestT = (i + t) / (VISTULA.length - 1);
+    }
+  }
+  return { d: best, t: bestT };
+}
+
+/* ---------- jeziora ---------- */
+const LAKES = [
+  { p: geoToWorld(52.46, 16.75), r: 1500, depth: 14 }, // Kierskie pod Poznaniem
+  { p: geoToWorld(52.47, 21.02), r: 2600, depth: 11 }, // Zalew Zegrzyński
+  { p: geoToWorld(54.03, 18.10), r: 1400, depth: 16 }, // jeziora kaszubskie
+  { p: geoToWorld(53.72, 17.55), r: 1200, depth: 13 },
+  { p: geoToWorld(53.60, 20.60), r: 1700, depth: 12 }, // pojezierze mazurskie
+];
+
+/**
+ * Wysokość terenu w metrach dla punktu (x, z).
+ *
+ * Teren odwzorowuje realia: niziny 60-150 m, morenowe wzniesienia Kaszub
+ * do ok. 300 m, obniżenie doliny Wisły i Bałtyk na północy. Nie ma tu gór —
+ * trójkąt Gdańsk-Poznań-Warszawa to najbardziej płaski fragment Polski.
+ * Lotniska są wypłaszczane na końcu, bo pas z jakimkolwiek nachyleniem
+ * fizyka zaklasyfikowałaby jako zbocze i każde lądowanie byłoby katastrofą.
+ */
 export function terrainHeight(x, z) {
-  // duże pasma górskie
-  const base = fbm(x / 11000 + 13.7, z / 11000 - 5.2, 4);
-  let h = Math.pow(base, 2.4) * 2600 - 90;
+  /* --- tło: niziny z łagodną falą --- */
+  let h = 72 + (fbm(x / 21000 + 11.3, z / 21000 - 4.1, 3) - 0.5) * 95;
 
-  // pagórki i faktura
-  h += (fbm(x / 2600 - 2.1, z / 2600 + 7.4, 3) - 0.5) * 220;
-  h += (fbm(x / 700, z / 700, 2) - 0.5) * 35;
+  /* --- Pojezierze Kaszubskie i Wysoczyzna Gdańska --- */
+  const kasz = geoToWorld(54.15, 18.05);
+  const dk = Math.hypot((x - kasz.x) / 15500, (z - kasz.z) / 12500);
+  h += Math.max(0, 1 - dk * dk) * 215 * (0.55 + fbm(x / 5200, z / 5200, 2) * 0.9);
 
-  // wygładzenie wokół lotnisk
+  /* --- Pojezierze Mazurskie na północnym wschodzie --- */
+  const maz = geoToWorld(53.75, 20.90);
+  const dm = Math.hypot((x - maz.x) / 17000, (z - maz.z) / 13000);
+  h += Math.max(0, 1 - dm * dm) * 95 * (0.6 + fbm(x / 6100 + 3.1, z / 6100, 2) * 0.8);
+
+  /* --- faktura w średniej i drobnej skali --- */
+  h += (fbm(x / 3400 - 2.1, z / 3400 + 7.4, 3) - 0.5) * 42;
+  h += (fbm(x / 900, z / 900, 2) - 0.5) * 11;
+
+  /* --- dolina Wisły: szerokie obniżenie wzdłuż biegu rzeki --- */
+  const vis = vistulaDistance(x, z);
+  if (vis.d < 9000) {
+    const valley = 1 - smoothstep(1800, 9000, vis.d);
+    // w dolnym biegu dolina schodzi praktycznie do poziomu morza
+    const bedLevel = 58 * (1 - vis.t) + 2 * vis.t;
+    h = h * (1 - valley) + bedLevel * valley;
+    // samo koryto jeszcze niżej, żeby woda miała gdzie stanąć
+    if (vis.d < 700) h -= (1 - vis.d / 700) * 9;
+  }
+
+  /* --- jeziora --- */
+  for (const lake of LAKES) {
+    const d = Math.hypot(x - lake.p.x, z - lake.p.z);
+    if (d < lake.r * 1.8) {
+      const t = 1 - smoothstep(lake.r * 0.7, lake.r * 1.8, d);
+      h = h * (1 - t) + (-lake.depth) * t;
+    }
+  }
+
+  /* --- Bałtyk --- */
+  const zc = coastZ(x);
+  if (z < zc + 2600) {
+    // im dalej na północ od brzegu, tym głębiej; przy brzegu płycizna
+    const sea = smoothstep(zc + 2600, zc - 7000, z);
+    const depth = -6 - 150 * smoothstep(zc, zc - 26000, z);
+    h = h * (1 - sea) + depth * sea;
+
+    // Półwysep Helski wystaje ponad wodę
+    const hel = helSpit(x, z);
+    if (hel > 0) h = h * (1 - hel) + (3 + hel * 7) * hel;
+  }
+
+  /* --- wypłaszczenie wokół lotnisk (musi być ostatnie) --- */
   for (const ap of AIRPORTS) {
     const d = Math.hypot(x - ap.x, z - ap.z);
     const outer = ap.flatRadius * 2.6;
@@ -179,23 +334,32 @@ export function terrainSlopeMesh(x, z) {
   return Math.hypot(dhdx, dhdz);
 }
 
-/** Kolor terenu zależny od wysokości i nachylenia (zwraca [r,g,b] 0..1). */
+/**
+ * Kolor terenu zależny od wysokości i nachylenia (zwraca [r,g,b] 0..1).
+ *
+ * Paleta polska: najwyższy punkt mapy leży poniżej 350 m, więc progi skał
+ * i śniegu nie mają już zastosowania. Zamiast tego rozróżniamy to, co
+ * naprawdę widać z powietrza nad nizinami: piaszczyste plaże, pola uprawne
+ * w kilku odcieniach, łąki i ciemne kompleksy leśne. Lasy sadzimy wyżej
+ * i na stromiźnie, bo tam rolnictwo nie sięga.
+ */
 export function terrainColor(h, slope) {
   let c;
-  if (h < 4) c = [0.76, 0.71, 0.52]; // plaża
-  else if (h < 260) c = [0.27, 0.42, 0.22]; // łąki
-  else if (h < 700) c = [0.24, 0.36, 0.2] // lasy
-  else if (h < 1400) c = [0.38, 0.35, 0.3]; // skały
-  else c = [0.86, 0.88, 0.92]; // śnieg
+  if (h < 0.5) c = [0.62, 0.60, 0.46];        // płycizna / dno
+  else if (h < 6) c = [0.78, 0.73, 0.55];     // plaża, mierzeja
+  else if (h < 70) c = [0.42, 0.50, 0.26];    // niziny: pola i łąki
+  else if (h < 150) c = [0.36, 0.45, 0.23];   // wyżej: mozaika pól
+  else if (h < 240) c = [0.28, 0.39, 0.21];   // pogranicze lasów
+  else c = [0.21, 0.32, 0.17];                // zwarte kompleksy leśne
 
-  // strome zbocza = skała
-  const rock = smoothstep(0.35, 0.75, slope);
+  // Strome zbocza (krawędzie dolin, skarpy morenowe) zostają zalesione
+  // albo odsłonięte — w obu wypadkach ciemniejsze i bardziej szare.
+  const steep = smoothstep(0.08, 0.3, slope);
   c = [
-    c[0] * (1 - rock) + 0.36 * rock,
-    c[1] * (1 - rock) + 0.33 * rock,
-    c[2] * (1 - rock) + 0.3 * rock,
+    c[0] * (1 - steep) + 0.30 * steep,
+    c[1] * (1 - steep) + 0.33 * steep,
+    c[2] * (1 - steep) + 0.22 * steep,
   ];
 
-  // delikatne zróżnicowanie
   return c;
 }
