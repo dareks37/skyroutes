@@ -424,6 +424,17 @@ const inst = createSafe('instruments.js', () => createInstruments(), INSTRUMENTS
 /* Warstwa PWA: service worker, pełny ekran, blokada wygaszania, wibracje. */
 const pwa = createSafe('pwa.js', createPwa, PWA_STUB);
 const cheat = createSafe('cheatsheet.js', createCheatsheet, CHEATSHEET_STUB);
+
+/* Znacznik wersji w menu — pozwala jednym spojrzeniem sprawdzić, czy telefon
+   pokazuje świeżą grę, czy kopię z pamięci podręcznej. Wartość wstrzykuje
+   Vite przy budowaniu (patrz `define` w vite.config.js). */
+try {
+  const stampEl = document.getElementById('buildStamp');
+  if (stampEl) stampEl.textContent = `• wersja ${typeof __BUILD__ === 'string' ? __BUILD__ : '?'}`;
+} catch (e) {
+  /* brak znacznika nie może wywrócić gry */
+}
+
 pwa.register();         // w trybie dev pomijane automatycznie
 pwa.installPromptUi();  // dyskretny baner „Dodaj do ekranu głównego"
 

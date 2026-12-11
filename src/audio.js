@@ -935,10 +935,45 @@ export function createAudio() {
   /*  API publiczne                                                   */
   /* ================================================================ */
 
+  /**
+   * iOS traktuje dźwięk ze strony jak dzwonek, więc PRZEŁĄCZNIK CISZY na boku
+   * iPhone'a wycisza całą grę — nawet przy odkręconej głośności.
+   * `navigator.audioSession` (iOS 16.4+) pozwala zadeklarować, że to
+   * odtwarzanie multimediów; wtedy przełącznik przestaje obowiązywać.
+   */
+  function claimPlaybackSession() {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.audioSession) {
+        navigator.audioSession.type = 'playback';
+      }
+    } catch (e) {
+      /* nieobsługiwane — zostaje przełącznik ciszy */
+    }
+  }
+
+  /**
+   * Safari uznaje kontekst za odblokowany dopiero wtedy, gdy w trakcie gestu
+   * coś faktycznie zabrzmi. Samo `resume()` bywa za mało. Puszczamy jedną
+   * próbkę ciszy — niesłyszalną, ale wybudzającą sprzęt.
+   */
+  function primeWithSilence() {
+    try {
+      if (!ctx || typeof ctx.createBuffer !== 'function') return;
+      const src = ctx.createBufferSource();
+      src.buffer = ctx.createBuffer(1, 1, ctx.sampleRate || 44100);
+      src.connect(ctx.destination);
+      if (typeof src.start === 'function') src.start(0);
+    } catch (e) {
+      /* to tylko próba wybudzenia */
+    }
+  }
+
   /** Odblokowanie kontekstu po pierwszym geście użytkownika. */
   async function unlock() {
     if (disposed || !ensureContext()) return false;
+    claimPlaybackSession();
     buildGraph();
+    primeWithSilence();
     try {
       if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
         await ctx.resume();
@@ -946,6 +981,26 @@ export function createAudio() {
     } catch (e) {
       /* przeglądarka odmówiła — spróbujemy przy następnym geście */
     }
+
+    // Na iOS pierwsze `resume()` potrafi zostać odrzucone mimo gestu.
+    // Podpinamy ponowną próbę przy następnym dotknięciu ekranu i odpinamy ją,
+    // gdy tylko kontekst ruszy.
+    if (ctx && ctx.state !== 'running' && typeof document !== 'undefined') {
+      const retry = () => {
+        claimPlaybackSession();
+        primeWithSilence();
+        if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+          ctx.resume().catch(() => {});
+        }
+        if (!ctx || ctx.state === 'running') {
+          document.removeEventListener('touchend', retry);
+          document.removeEventListener('pointerup', retry);
+        }
+      };
+      document.addEventListener('touchend', retry);
+      document.addEventListener('pointerup', retry);
+    }
+
     applyVolume();
     return true;
   }

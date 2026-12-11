@@ -58,8 +58,21 @@ function znormalizujBase(surowa) {
 
 const base = znormalizujBase(process.env.PUBLIC_BASE);
 
+/**
+ * Znacznik wersji wstrzykiwany do kodu przy budowaniu.
+ *
+ * Powód: telefon potrafi serwować starą kopię gry z pamięci podręcznej
+ * (iOS robi to szczególnie uparcie), a bez widocznej wersji nie da się
+ * odróżnić „poprawka nie działa" od „poprawka nie dotarła".
+ */
+const BUILD_STAMP = new Date().toISOString().slice(0, 16).replace('T', ' ');
+
 export default defineConfig({
   base,
+
+  define: {
+    __BUILD__: JSON.stringify(BUILD_STAMP),
+  },
 
   build: {
     // Three.js w jednej paczce zawsze przekroczy domyślny próg 500 kB.
