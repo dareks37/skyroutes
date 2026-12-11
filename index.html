@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0a1626" />
+  <title>Sky Routes — symulator lotu 3D</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <!-- ============ MENU ============ -->
+  <div id="menu" class="overlay">
+    <div class="panel">
+      <h1>SKY<span>ROUTES</span></h1>
+      <p class="tagline">Wystartuj, przeleć trasę, wyląduj.</p>
+
+      <h2>1. Wybierz samolot</h2>
+      <div id="planePicker" class="picker"></div>
+
+      <h2>2. Lotnisko startowe</h2>
+      <div id="fromPicker" class="picker small"></div>
+
+      <h2>3. Lotnisko docelowe</h2>
+      <div id="toPicker" class="picker small"></div>
+
+      <button id="startBtn" class="primary">ROZPOCZNIJ LOT</button>
+
+      <details class="help">
+        <summary>Sterowanie</summary>
+        <div class="keys">
+          <div><b>W / S</b><span>dziób w dół / w górę</span></div>
+          <div><b>A / D</b><span>przechył w lewo / prawo</span></div>
+          <div><b>Q / E</b><span>ster kierunku (ogon)</span></div>
+          <div><b>Shift / Ctrl</b><span>ciąg + / −</span></div>
+          <div><b>spacja</b><span>hamulce</span></div>
+          <div><b>G</b><span>podwozie</span></div>
+          <div><b>F</b><span>klapy</span></div>
+          <div><b>C</b><span>zmiana kamery</span></div>
+          <div><b>T</b><span>przyspieszenie czasu</span></div>
+          <div><b>Esc / P</b><span>pauza</span></div>
+        </div>
+        <p class="hint">Na telefonie: lewy drążek = ster, prawy suwak = ciąg, przyciski po bokach.</p>
+      </details>
+    </div>
+  </div>
+
+  <!-- ============ HUD ============ -->
+  <div id="hud" class="hidden">
+    <div class="hud-top">
+      <div class="tape" id="spdBox"><label>PRĘDKOŚĆ</label><b id="spd">0</b><small>kts</small></div>
+      <div class="hud-center">
+        <div id="compass"><div id="compassStrip"></div><div class="compass-mark"></div></div>
+        <div id="phase">NA ZIEMI</div>
+      </div>
+      <div class="tape" id="altBox"><label>WYSOKOŚĆ</label><b id="alt">0</b><small>ft</small></div>
+    </div>
+
+    <div id="crosshair"><span></span><i></i></div>
+
+    <div class="hud-left">
+      <div class="gauge"><label>CIĄG</label><div class="bar"><i id="thrBar"></i></div><b id="thrVal">0%</b></div>
+      <div class="gauge"><label>V/S</label><b id="vsVal">0</b><small>ft/min</small></div>
+      <div class="flags">
+        <span id="flagGear" class="flag">PODWOZIE</span>
+        <span id="flagFlaps" class="flag">KLAPY 0</span>
+        <span id="flagStall" class="flag danger">PRZECIĄGNIĘCIE</span>
+        <span id="flagBrake" class="flag">HAMULCE</span>
+      </div>
+    </div>
+
+    <div class="hud-right">
+      <canvas id="minimap" width="200" height="200"></canvas>
+      <div class="nav">
+        <div><label>CEL</label><b id="navTo">—</b></div>
+        <div><label>DYSTANS</label><b id="navDist">—</b></div>
+        <div><label>KURS NA</label><b id="navBrg">—</b></div>
+      </div>
+    </div>
+
+    <div id="message"></div>
+    <div id="timewarp" class="hidden">×1</div>
+
+    <!-- dotykowe sterowanie -->
+    <div id="touch" class="hidden">
+      <div id="stick"><div id="stickKnob"></div><span class="stick-hint">STER</span></div>
+      <div id="throttle"><div id="throttleFill"></div><span class="thr-hint">CIĄG</span></div>
+      <div id="touchBtns">
+        <button data-act="yawL">◄</button>
+        <button data-act="yawR">►</button>
+        <button data-act="gear">PODW</button>
+        <button data-act="flaps">KLAPY</button>
+        <button data-act="brake">HAM</button>
+        <button data-act="view">KAM</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ MODAL WYNIKU ============ -->
+  <div id="result" class="overlay hidden">
+    <div class="panel narrow">
+      <h1 id="resTitle">LĄDOWANIE</h1>
+      <div id="resGrade">A</div>
+      <ul id="resList"></ul>
+      <div class="row">
+        <button id="againBtn">Powtórz lot</button>
+        <button id="nextBtn" class="primary">Następny lot</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ PAUZA ============ -->
+  <div id="pause" class="overlay hidden">
+    <div class="panel narrow">
+      <h1>PAUZA</h1>
+      <div class="row">
+        <button id="menuBtn">Menu</button>
+        <button id="resumeBtn" class="primary">Wróć do gry</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

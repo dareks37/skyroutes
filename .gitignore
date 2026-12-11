@@ -1,0 +1,25 @@
+# zależności
+node_modules/
+
+# wynik budowania
+dist/
+.vite/
+
+# systemowe
+.DS_Store
+Thumbs.db
+
+# logi
+npm-debug.log*
+yarn-error.log*
+*.log
+
+# edytory
+.vscode/
+.idea/
+*.swp
+
+# lokalne ustawienia narzędzi
+.claude/settings.local.json
+.env
+.env.local
