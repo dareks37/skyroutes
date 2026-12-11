@@ -181,14 +181,22 @@ const CSS = `
   .ap-wrap.ap-on{ transform:translate(-50%,0) scale(.84); } }
 `;
 
+/** Jeden arkusz na wszystkie instancje modułu. */
+let styleEl = null;
+
 function injectStyle() {
   if (!hasDocument()) return null;
-  let node = document.getElementById(STYLE_ID);
-  if (node) return node;
-  node = document.createElement('style');
+  if (styleEl && styleEl.parentNode) return styleEl;
+  const existing = document.getElementById ? document.getElementById(STYLE_ID) : null;
+  if (existing) {
+    styleEl = existing;
+    return styleEl;
+  }
+  const node = document.createElement('style');
   node.id = STYLE_ID;
   node.textContent = CSS;
   (document.head || document.documentElement).appendChild(node);
+  styleEl = node;
   return node;
 }
 
@@ -313,7 +321,9 @@ export function createApproach(scene) {
       fog: false,
     });
     const halo = new THREE.Sprite(spriteMat);
-    halo.scale.set(0.05, 0.05, 1);
+    // sizeAttenuation=false -> `scale` oznacza stały rozmiar na ekranie
+    // (ok. 2% szerokości okna), więc światło widać tak samo z 500 m i z 20 km.
+    halo.scale.set(0.034, 0.034, 1);
     halo.frustumCulled = false;
     halo.renderOrder = 3;
     box.add(halo);
@@ -355,18 +365,21 @@ export function createApproach(scene) {
   /*  DOM                                                             */
   /* ================================================================ */
 
-  const styleNode = injectStyle();
+  injectStyle();
   let dom = null;
 
   function buildDom() {
     if (!hasDocument() || !document.body) return null;
+    injectStyle(); // idempotentne — gdyby moduł powstał przed <head>
 
     const wrap = document.createElement('div');
     wrap.className = 'ap-wrap';
 
     const title = document.createElement('div');
     title.className = 'ap-title';
-    title.innerHTML = 'PODEJŚCIE <i>—</i>';
+    const titleVal = document.createElement('i');
+    titleVal.textContent = 'PODEJŚCIE';
+    title.appendChild(titleVal);
     wrap.appendChild(title);
 
     const cross = document.createElement('div');
@@ -449,7 +462,7 @@ export function createApproach(scene) {
 
     return {
       wrap,
-      title: title.querySelector('i'),
+      title: titleVal,
       hub,
       barH,
       barV,
@@ -661,6 +674,8 @@ export function createApproach(scene) {
   }
 
   function updateDom(dt) {
+    // <body> mogło jeszcze nie istnieć w chwili tworzenia modułu
+    if (!dom && !disposed && hasDocument() && document.body) dom = buildDom();
     if (!dom) return;
 
     if (!state.active || !visible) {
@@ -689,10 +704,11 @@ export function createApproach(scene) {
     const colLoc = colorFor(absLoc, LOC_FULL_DEG);
     const colGs = colorFor(absGs, GS_FULL_DEG);
 
-    // Belka pozioma = ścieżka schodzenia. Gdy jesteśmy za nisko (gsError < 0),
-    // ścieżka jest NAD nami, więc belka wędruje do góry (ujemne Y w CSS).
-    paintBar(dom.barH, c, 'colH', -gsRatio * SCALE_PX, true, colGs, absGs > GS_FULL_DEG * 2);
-    // Belka pionowa = localizer. Gdy jesteśmy na prawo od osi, oś jest po lewej.
+    // Wskazania w konwencji „leć do belki" (fly-to), jak w prawdziwym ILS:
+    // belka pokazuje, GDZIE jest ścieżka względem samolotu.
+    // Za wysoko (gsRatio > 0) -> ścieżka jest pod nami -> belka w dół (+Y w CSS).
+    paintBar(dom.barH, c, 'colH', gsRatio * SCALE_PX, true, colGs, absGs > GS_FULL_DEG * 2);
+    // Na prawo od osi (locRatio > 0) -> oś jest po lewej -> belka w lewo (−X).
     paintBar(dom.barV, c, 'colV', -locRatio * SCALE_PX, false, colLoc, absLoc > LOC_FULL_DEG * 2);
 
     const hit = absLoc <= LOC_FULL_DEG / DOT_COUNT && absGs <= GS_FULL_DEG / DOT_COUNT;
@@ -925,7 +941,17 @@ export function createApproach(scene) {
 
     if (dom && dom.wrap && dom.wrap.parentNode) dom.wrap.parentNode.removeChild(dom.wrap);
     dom = null;
-    if (styleNode && styleNode.parentNode) styleNode.parentNode.removeChild(styleNode);
+    // styl usuwamy tylko wtedy, gdy nie korzysta z niego inna instancja
+    if (
+      styleEl &&
+      styleEl.parentNode &&
+      hasDocument() &&
+      document.querySelector &&
+      !document.querySelector('.ap-wrap')
+    ) {
+      styleEl.parentNode.removeChild(styleEl);
+      styleEl = null;
+    }
 
     airport = null;
     threshold = null;

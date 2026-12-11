@@ -198,6 +198,103 @@ function drawMinimap(ctx, canvas, data, nowMs) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  Radiowysokościomierz (dobudowywany z JS)                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Wysokość nad poziomem morza nic nie mówi o tym, jak blisko jest ziemia —
+ * a to właśnie odczyt „ile mam pod kołami" buduje wrażenie wysokości.
+ * Element dokładamy dynamicznie, bo index.html i style.css należą do innych
+ * modułów; stąd własny <style> z prefiksem klas `hud2-`.
+ */
+const RA_SHOW_FT = 8000; // powyżej tej wysokości nad terenem odczyt znika
+const RA_WARN_FT = 500; // poniżej — kolor ostrzegawczy (zbliżanie do ziemi)
+const HIGH_TERRAIN_M = 700; // teren powyżej tej wysokości wyróżniamy kolorem
+const FT_TO_M = 0.3048;
+
+const RA_STYLE_ID = 'hud2-style';
+const RA_CSS = `
+.hud2-ra {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(120, 190, 255, 0.18);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  line-height: 1.15;
+  opacity: 1;
+  transition: opacity 0.18s linear;
+}
+.hud2-ra.hud2-off { display: none; }
+.hud2-ra label {
+  display: block;
+  font-size: 9px;
+  letter-spacing: 1.5px;
+  opacity: 0.55;
+}
+.hud2-ra b {
+  font-size: 15px;
+  line-height: 1.1;
+  color: #4cc2ff;
+  font-weight: 700;
+}
+.hud2-ra small { font-size: 9px; opacity: 0.5; margin-left: 3px; }
+.hud2-ra.hud2-near b { color: #ff5c5c; }
+.hud2-ra.hud2-near label { opacity: 0.8; }
+.hud2-terrain {
+  font-size: 9px;
+  letter-spacing: 1.2px;
+  opacity: 0.62;
+  margin-top: 2px;
+}
+.hud2-terrain i { font-style: normal; color: #4cc2ff; }
+.hud2-terrain.hud2-high { opacity: 0.95; }
+.hud2-terrain.hud2-high i { color: #ffd24c; }
+`;
+
+/** Wstrzykuje arkusz stylów (raz na stronę) i buduje blok odczytu RA. */
+function buildRadioAltimeter() {
+  if (typeof document === 'undefined' || !document.createElement) return null;
+
+  if (!document.getElementById(RA_STYLE_ID)) {
+    const style = document.createElement('style');
+    style.id = RA_STYLE_ID;
+    style.textContent = RA_CSS;
+    (document.head || document.body || document.documentElement).appendChild(style);
+  }
+
+  const box = document.createElement('div');
+  box.className = 'hud2-ra hud2-off';
+  box.id = 'hud2Ra';
+
+  const label = document.createElement('label');
+  label.textContent = 'NAD TERENEM';
+  box.appendChild(label);
+
+  const value = document.createElement('b');
+  value.textContent = '0';
+  box.appendChild(value);
+
+  const unit = document.createElement('small');
+  unit.textContent = 'ft RA';
+  box.appendChild(unit);
+
+  const terrain = document.createElement('div');
+  terrain.className = 'hud2-terrain';
+  const terrainValue = document.createElement('i');
+  terrain.appendChild(document.createTextNode('TEREN '));
+  terrain.appendChild(terrainValue);
+  terrain.appendChild(document.createTextNode(' m'));
+  box.appendChild(terrain);
+
+  // Pod głównym odczytem wysokości; gdyby kiedyś zabrakło #altBox,
+  // doklejamy się do rodzica #alt, a w ostateczności nie robimy nic.
+  const host = el('altBox') || (el('alt') && el('alt').parentNode);
+  if (!host || !host.appendChild) return null;
+  host.appendChild(box);
+
+  return { box, value, terrain, terrainValue };
+}
+
+/* ------------------------------------------------------------------ */
 /*  Fabryka HUD-a                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -225,6 +322,10 @@ export function createHUD() {
     message: el('message'),
     timewarp: el('timewarp'),
   };
+
+  /* ---------- radiowysokościomierz: element dobudowany z JS ---------- */
+  const ra = buildRadioAltimeter();
+  const lastRa = { visible: null, ft: NaN, near: null, terrain: NaN, high: null };
 
   /* ---------- busola: jednorazowe zbudowanie taśmy ---------- */
   if (nodes.compassStrip && !nodes.compassStrip.childElementCount) {
@@ -275,6 +376,51 @@ export function createHUD() {
     }
   }
 
+  /* ---------- radiowysokościomierz ---------- */
+
+  /**
+   * @param {number} altFt     wysokość nad poziomem morza [ft]
+   * @param {number} altAglFt  wysokość nad terenem [ft] (z main.js)
+   */
+  function updateRadioAltimeter(altFt, altAglFt) {
+    if (!ra) return;
+
+    const visible = isFinite(altAglFt) && altAglFt < RA_SHOW_FT;
+    if (visible !== lastRa.visible) {
+      lastRa.visible = visible;
+      ra.box.classList.toggle('hud2-off', !visible);
+    }
+    if (!visible) return;
+
+    // do 2500 ft co 10 ft (jak w prawdziwym RA), wyżej co 50 ft —
+    // mniej migotania cyfr i mniej zapisów do DOM
+    const agl = Math.max(0, altAglFt);
+    const step = agl < 2500 ? 10 : 50;
+    const ft = Math.round(agl / step) * step;
+    if (ft !== lastRa.ft) {
+      lastRa.ft = ft;
+      ra.value.textContent = String(ft);
+    }
+
+    const near = agl < RA_WARN_FT;
+    if (near !== lastRa.near) {
+      lastRa.near = near;
+      ra.box.classList.toggle('hud2-near', near);
+    }
+
+    // wysokość terenu pod samolotem = wysokość bezwzględna - wysokość nad terenem
+    const terrainM = Math.round(((altFt - altAglFt) * FT_TO_M) / 10) * 10;
+    if (terrainM !== lastRa.terrain) {
+      lastRa.terrain = terrainM;
+      ra.terrainValue.textContent = String(terrainM);
+    }
+    const high = terrainM >= HIGH_TERRAIN_M;
+    if (high !== lastRa.high) {
+      lastRa.high = high;
+      ra.terrain.classList.toggle('hud2-high', high);
+    }
+  }
+
   /* ---------- API ---------- */
 
   function show(visible) {
@@ -294,7 +440,11 @@ export function createHUD() {
     setClass(nodes.spdBox, 'warn', tooSlow);
 
     // --- wysokość ---
-    setText(nodes.alt, String(Math.round(Number(data.altFt) || 0)));
+    const altFt = Number(data.altFt) || 0;
+    setText(nodes.alt, String(Math.round(altFt)));
+
+    // --- radiowysokościomierz + wysokość terenu pod samolotem ---
+    updateRadioAltimeter(altFt, Number(data.altAglFt));
 
     // --- busola + faza lotu ---
     updateCompass(data.headingDeg);

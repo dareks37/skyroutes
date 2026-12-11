@@ -29,6 +29,21 @@ const LOOK_K = 6;           // stała wygładzania punktu patrzenia [1/s]
 const BANK_FOLLOW = 0.35;   // ułamek przechyłu przenoszony na kamerę (0 = brak choroby morskiej)
 const LOOK_AHEAD = 25;      // punkt patrzenia przed dziobem [m]
 
+/* --- kamera pościgowa: odległość i wysokość w długościach kadłuba ---
+ * Poprzednie 1.7 L dawało kadr, w którym samolot zajmował blisko połowę
+ * szerokości ekranu. Przy tak dużym obiekcie na pierwszym planie oko nie ma
+ * jak porównać go z ziemią i wszystko spłaszcza się do „szorowania po gruncie".
+ * Odsuwamy kamerę i dodatkowo uzależniamy kadr od wysokości nad terenem:
+ *   - nisko  -> kamera niżej, bliżej horyzontu (widać przesuwający się teren),
+ *   - wysoko -> kamera wyżej i dalej, patrzy bardziej w dół (widać, ile jest pod spodem).
+ */
+const CHASE_DIST = 2.3;     // odległość za samolotem [długości kadłuba]
+const CHASE_DIST_HIGH = 0.3; // ile dochodzi na dużej wysokości
+const CHASE_HEIGHT = 0.34;  // wysokość nad samolotem [długości kadłuba]
+const CHASE_HEIGHT_LOW = 0.72;  // mnożnik wysokości tuż nad ziemią
+const CHASE_HEIGHT_HIGH = 1.55; // mnożnik wysokości na pułapie
+const CHASE_AGL_FULL = 2500; // od tej wysokości nad terenem kadr jest „wysoki" [m]
+
 const FOV_BASE = 60;        // FOV w spoczynku (tryb chase)
 const FOV_FAST = 72;        // FOV przy prędkości maksymalnej
 const FOV_COCKPIT = 70;
@@ -128,11 +143,20 @@ export function createCameraRig(camera) {
 
   /* ---------------------- tryby kamery ----------------------- */
 
+  /** Wysokość nad terenem [m] — do strojenia kadru; brak danych = 600 m. */
+  function altitudeAGL(flight) {
+    const agl = flight ? flight.altitudeAGL : NaN;
+    return typeof agl === 'number' && isFinite(agl) ? Math.max(0, agl) : 600;
+  }
+
   /** Tryb „ZA SAMOLOTEM" — używany też jako awaryjny dla wieży poza zasięgiem. */
   function updateChase(dt, flight, immediate) {
     const L = spec.body.length;
-    const dist = L * 1.7;
-    const height = L * 0.42;
+
+    // 0 tuż nad ziemią, 1 na pułapie — steruje wysokością i odległością kamery
+    const t = clamp(altitudeAGL(flight) / CHASE_AGL_FULL, 0, 1);
+    const dist = L * (CHASE_DIST + CHASE_DIST_HIGH * t);
+    const height = L * CHASE_HEIGHT * (CHASE_HEIGHT_LOW + (CHASE_HEIGHT_HIGH - CHASE_HEIGHT_LOW) * t);
 
     dampedOrientation(flight, _quat);
 

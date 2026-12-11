@@ -10,7 +10,7 @@
 
 import * as THREE from 'three';
 
-import { terrainHeight } from './terrain.js';
+import { terrainHeightMesh } from './terrain.js';
 import { AIRPORTS, getAirport, runwayPoint, headingToVector, vectorToHeading } from './airports.js';
 import { getAircraft, buildAircraftModel } from './aircraft.js';
 import { FlightModel } from './physics.js';
@@ -48,6 +48,10 @@ const MENU_ORBIT_RADIUS = 1900;
 const MENU_ORBIT_HEIGHT = 480;
 
 const HINT_COOLDOWN = 4; // minimalny odstęp powtarzanych ostrzeżeń [s]
+
+const TERRAIN_LOOKAHEAD = 15;       // na ile sekund w przód patrzy ostrzeżenie o terenie [s]
+const TERRAIN_LOOKAHEAD_STEPS = 10; // liczba próbek wzdłuż przewidywanego toru
+const TERRAIN_WARN_CLEARANCE = 120; // minimalny prześwit nad terenem na tej trasie [m]
 
 /* ================================================================== */
 /*  Pomocnicze                                                        */
@@ -217,6 +221,10 @@ const hudData = {
   flaps: 0,
   stalled: false,
   brakes: false,
+  // `brakes` = hamowanie efektywne (spacja LUB postojowy) — istniejąca flaga HUD
+  // działa bez zmian. `parkingBrake` jest dodatkiem: HUD może nim odróżnić
+  // „HAMULCE" od „POSTOJOWY". Pole jest opcjonalne, hud.js nie musi go czytać.
+  parkingBrake: false,
   onGround: true,
   destId: null,
   destName: '—',
@@ -285,9 +293,12 @@ function startFlight(selection) {
   scene.add(model.group);
 
   /* --- model lotu na progu oddalonym od kierunku startu --- */
-  flight = new FlightModel(spec, terrainHeight);
+  // terrainHeightMesh = wysokość powierzchni, którą gracz naprawdę widzi.
+  // Gładkie terrainHeight() różni się od siatki nawet o ~21 m — to przez tę
+  // rozbieżność samolot potrafił wejść w zbocze albo lewitować nad szczytem.
+  flight = new FlightModel(spec, terrainHeightMesh);
   const start = runwayPoint(from, -0.92);
-  flight.placeOnRunway(start.x, start.z, terrainHeight(start.x, start.z), from.heading);
+  flight.placeOnRunway(start.x, start.z, terrainHeightMesh(start.x, start.z), from.heading);
   model.group.position.copy(flight.position);
   model.group.quaternion.copy(flight.quaternion);
 
@@ -323,7 +334,11 @@ function startFlight(selection) {
   hints.clear();
   hintTimes.clear();
 
-  hud.message(`${from.name} → ${to.name} — zwolnij hamulce i dodaj ciągu`, 'info', 4200);
+  hud.message(
+    `${from.name} → ${to.name} — HAMULEC POSTOJOWY zaciągnięty, zwolnij go spacją i dodaj ciągu`,
+    'info',
+    5200
+  );
 }
 
 function retryFlight() {
@@ -432,8 +447,42 @@ function hintRepeat(key, text, type, ms) {
   hud.message(text, type, ms);
 }
 
+/**
+ * Ostrzeżenie o zbliżaniu do terenu (odpowiednik GPWS).
+ * Rzutujemy tor lotu na TERRAIN_LOOKAHEAD sekund do przodu i sprawdzamy,
+ * czy gdzieś po drodze prześwit nad siatką terenu spada poniżej progu.
+ */
+function updateTerrainWarning(distToDest) {
+  if (!flight || flight.crashed || flight.onGround) return;
+  if (flight.speed < 30) return;
+
+  // W konfiguracji do lądowania i blisko celu ostrzeżenie milknie — inaczej
+  // krzyczałoby przez całe podejście, tak jak prawdziwy GPWS bez inhibitu.
+  if (flight.gearDown && flight.flaps > 0 && distToDest < APPROACH_DIST) return;
+
+  const f = flight.forward;
+  const v = flight.speed;
+  for (let i = 1; i <= TERRAIN_LOOKAHEAD_STEPS; i++) {
+    const t = (TERRAIN_LOOKAHEAD * i) / TERRAIN_LOOKAHEAD_STEPS;
+    const x = flight.position.x + f.x * v * t;
+    const y = flight.position.y + f.y * v * t;
+    const z = flight.position.z + f.z * v * t;
+    if (y - terrainHeightMesh(x, z) < TERRAIN_WARN_CLEARANCE) {
+      hintRepeat('terrain', 'TEREN — PODCIĄGNIJ', 'bad', 2400);
+      return;
+    }
+  }
+}
+
 function updateHints(distToDest) {
   if (!flight || flight.crashed) return;
+
+  updateTerrainWarning(distToDest);
+
+  // Gracz dodał ciągu, a maszyna stoi — prawie na pewno nie wie o postojowym.
+  if (flight.parkingBrake && flight.throttle > 0.5 && flight.speed < 1) {
+    hintRepeat('parking', 'HAMULEC POSTOJOWY — naciśnij SPACJĘ, aby zwolnić', 'warn', 3200);
+  }
 
   if (flight.onGround && flight.throttle > 0.9 && flight.speed < spec.perf.rotateSpeed) {
     hintOnce(
@@ -619,6 +668,39 @@ function handleTouchdown() {
   else hud.message('PRZYZIEMIENIE — hamuj (spacja)', 'info', 2600);
 }
 
+/**
+ * Zderzenie z terenem zgłoszone przez fizykę (`flight.lastCrash`).
+ * Dotyczy sytuacji, w których samolot NIE przyziemił, tylko uderzył:
+ * wleciał w zbocze, zahaczył końcówką skrzydła, wbił się dziobem.
+ */
+function handleTerrainCrash() {
+  const c = flight.lastCrash;
+  if (!c) {
+    finishWithCrash('Zderzenie z terenem');
+    return;
+  }
+
+  const px = c.position.x;
+  const pz = c.position.z;
+  const onAirport = distanceToAirport(toAirport, px, pz) < toAirport.flatRadius;
+
+  // Poza lotniskiem na w miarę płaskim terenie gracz dostaje czytelniejszy powód.
+  let reason = c.reason;
+  if (!onAirport && c.slope <= 6 && c.point && c.point.startsWith('podwozie')) {
+    reason = 'Zderzenie z ziemią poza lotniskiem';
+  }
+
+  const rows = [
+    { label: 'Miejsce uderzenia', value: c.point },
+    { label: 'Prędkość', value: `${Math.round(c.speed * MS_TO_KTS)} kt`, bad: true },
+    { label: 'Nachylenie terenu', value: `${c.slope.toFixed(0)}°` },
+    { label: 'Czas lotu', value: formatTime(flightTime) },
+  ];
+
+  rig.shake(2.2);
+  finishWithCrash(reason, rows);
+}
+
 /** Dobieg zakończony — wystawiamy ocenę. */
 function finishLanding() {
   const L = pendingLanding;
@@ -760,7 +842,10 @@ function frame(now) {
         handleTouchdown();
         break;
       }
-      if (flight.crashed) break;
+      if (flight.crashed) {
+        handleTerrainCrash();
+        break;
+      }
     }
   }
 
@@ -824,6 +909,7 @@ function frame(now) {
     hudData.flaps = flight.flaps;
     hudData.stalled = flight.stalled;
     hudData.brakes = flight.brakes;
+    hudData.parkingBrake = flight.parkingBrake;
     hudData.onGround = flight.onGround;
     hudData.destId = toAirport.id;
     hudData.destName = toAirport.name;

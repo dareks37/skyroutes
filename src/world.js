@@ -19,28 +19,86 @@
  */
 
 import * as THREE from 'three';
-import { WORLD_SIZE, SEA_LEVEL, terrainHeight, terrainColor } from './terrain.js';
+import {
+  WORLD_SIZE,
+  SEA_LEVEL,
+  TERRAIN_SEGMENTS,
+  terrainHeight,
+  terrainHeightMesh,
+  terrainColor,
+} from './terrain.js';
 import { AIRPORTS, runwayLabel } from './airports.js';
 
 /* ------------------------------------------------------------------ */
 /*  Stałe konfiguracyjne                                               */
 /* ------------------------------------------------------------------ */
 
-const TERRAIN_SEGMENTS = 320; // 321x321 wierzchołków, ~205k trójkątów, 1 drawcall
+// TERRAIN_SEGMENTS pochodzi z terrain.js — fizyka i siatka MUSZĄ mieć tę samą
+// rozdzielczość (321x321 wierzchołków, ~205k trójkątów, 1 drawcall).
 const SKY_RADIUS = 60000;
 const SKY_TOP = 0x1b4fa8; // głęboki błękit zenitu
 const SKY_HORIZON = 0xbcd6ea; // jasna mgiełka przy horyzoncie
-const FOG_DENSITY = 0.000016;
 
-const CLOUD_COUNT = 120;
-const CLOUD_MIN_Y = 1200;
-const CLOUD_MAX_Y = 3500;
+/**
+ * Mgła wykładnicza = perspektywa powietrzna. To główny sygnał odległości dla oka,
+ * a przy okazji sygnał wysokości (im wyżej, tym dalej do ziemi, tym bardziej blaknie).
+ * FogExp2: zanik = 1 - exp(-(d * gęstość)^2), czyli dla 0.000034:
+ *   10 km -> 10 %, 20 km -> 34 %, 30 km -> 62 %, 45 km -> 87 % zmieszania z niebem.
+ * Poprzednia wartość 0.000016 dawała na 20 km ledwie 10 % — dal praktycznie nie blakła.
+ */
+const FOG_DENSITY = 0.000034;
+
+const CLOUD_COUNT = 260; // ~1 chmura na 31 km² — da się między nie wlecieć i nad nie wyjść
+const CLOUD_MIN_Y = 900;
+const CLOUD_MAX_Y = 3800;
+const CLOUD_LOW_BIAS = 1.7; // wykładnik losowania wysokości: większość chmur w dolnym piętrze
 const CLOUD_DRIFT = 7; // m/s — delikatny dryf na wschód
 
-const TREE_COUNT = 520;
-const ROCK_COUNT = 180;
+/* --- faktura terenu ------------------------------------------------ */
+const TERRAIN_DETAIL_SIZE = 256; // bok tekstury szumu w pikselach
+const TERRAIN_DETAIL_REPEAT = 620; // powtórzeń na bok mapy -> kafel ok. 145 m
+const TERRAIN_DETAIL_CONTRAST = 0.12; // +/- 12 % jasności, tekstura ma „migotać", nie rysować
+
+/* --- roślinność i obiekty referencyjne ----------------------------- */
 const SCATTER_MIN_H = 5; // nie sadzimy w wodzie / na plaży
 const SCATTER_MAX_H = 900; // ani powyżej górnej granicy lasu
+const TREELINE_FADE = 620; // od tej wysokości las rzednie aż do SCATTER_MAX_H
+
+/**
+ * Parametry pól rozsiewu (patrz createScatterField).
+ * cell — bok kafla [m], grid — ile kafli na bok (nieparzyste), per — slotów na kafel.
+ * Zasięg pola = cell * grid / 2 od kamery.
+ */
+const FIELD_CONIFER = { cell: 600, grid: 9, per: 150 }; // 12 150 slotów, zasięg 2.7 km
+const FIELD_BROADLEAF = { cell: 600, grid: 9, per: 70 }; //  5 670 slotów, zasięg 2.7 km
+const FIELD_BUSH = { cell: 600, grid: 5, per: 70 }; //  1 750 slotów, zasięg 1.5 km
+const FIELD_ROCK = { cell: 600, grid: 9, per: 9 }; //    729 slotów, zasięg 2.7 km
+const FIELD_FARM = { cell: 1800, grid: 9, per: 5 }; //    405 slotów, zasięg 8.1 km
+const FIELD_MAST = { cell: 3000, grid: 7, per: 2 }; //     98 slotów, zasięg 10.5 km
+
+const FIELD_BUDGET = 2; // ile kafli na pole wolno przeliczyć w jednej klatce
+const SPAWN_TRIES = 3.4; // ile kandydatów na slot — gęsty las wypełnia kafel do pełna
+
+/**
+ * Strefy wolne wokół lotnisk — PROSTOKĄT wzdłuż pasa, nie koło.
+ *
+ * Poprzednio drzewa omijały koło o promieniu 1,4 * flatRadius, czyli ponad
+ * 4 km od środka lotniska. Przy starcie i lądowaniu w kadrze nie było wtedy
+ * ani jednego punktu odniesienia dla wysokości — a to właśnie tam są
+ * najbardziej potrzebne. Teraz pusty zostaje tylko pas wraz ze światłami
+ * podejścia i korytarzem wlotowym; po bokach rośnie las, jak na prawdziwym
+ * lotnisku. Drzewa niczego nie zderzają (fizyka zna wyłącznie wysokość terenu),
+ * więc jedyne ryzyko to zasłanianie podejścia — stąd zapasy w osi pasa.
+ *
+ * side  — połowa szerokości korytarza [m]
+ * end   — ile metrów za progiem pasa korytarz jeszcze obowiązuje
+ *         (światła podejścia sięgają 900 m, stąd minimum 1100 m)
+ */
+const CLEAR_TREE = { side: 700, end: 1400 };
+const CLEAR_BUSH = { side: 480, end: 1100 };
+const CLEAR_ROCK = { side: 900, end: 1600 };
+const CLEAR_FARM = { side: 900, end: 1500 };
+const AP_CLEAR_MAST = 2.4; // maszt w strefie podejścia to zły pomysł — zostaje koło
 
 const SHADOW_MAX_AGL = 800; // powyżej tej wysokości nad terenem cień znika
 
@@ -57,6 +115,66 @@ function makeRng(seed) {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/* ------------------------------------------------------------------ */
+/*  Drobne narzędzia matematyczne (lokalne — terrain.js ich nie oddaje) */
+/* ------------------------------------------------------------------ */
+
+function clamp01(t) {
+  return t < 0 ? 0 : t > 1 ? 1 : t;
+}
+
+function smoothstep(edge0, edge1, x) {
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
+
+/** Hash w [0,1) dla pary liczb całkowitych — ten sam styl co w terrain.js. */
+function hash2(x, y) {
+  const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+  return s - Math.floor(s);
+}
+
+/** Gładki szum wartościowy (jedna oktawa) — do wyznaczania „wysp lasu". */
+function valueNoise(x, y) {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  const fx = x - xi;
+  const fy = y - yi;
+  const u = fx * fx * (3 - 2 * fx);
+  const v = fy * fy * (3 - 2 * fy);
+  const a = hash2(xi, yi);
+  const b = hash2(xi + 1, yi);
+  const c = hash2(xi, yi + 1);
+  const d = hash2(xi + 1, yi + 1);
+  return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
+}
+
+/** Hash periodyczny — kratka zawija się co `period`, więc tekstura nie ma szwów. */
+function hashTiled(x, y, period) {
+  const xi = ((x % period) + period) % period;
+  const yi = ((y % period) + period) % period;
+  return hash2(xi, yi);
+}
+
+/** Szum wartościowy zawijający się co `period` komórek. */
+function tiledNoise(x, y, period) {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  const fx = x - xi;
+  const fy = y - yi;
+  const u = fx * fx * (3 - 2 * fx);
+  const v = fy * fy * (3 - 2 * fy);
+  const a = hashTiled(xi, yi, period);
+  const b = hashTiled(xi + 1, yi, period);
+  const c = hashTiled(xi, yi + 1, period);
+  const d = hashTiled(xi + 1, yi + 1, period);
+  return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
+}
+
+function mod(n, m) {
+  return ((n % m) + m) % m;
 }
 
 /* ------------------------------------------------------------------ */
@@ -80,6 +198,22 @@ export function _vertexToWorld(ix, iy, segments) {
   const half = WORLD_SIZE / 2;
   return { x: -half + ix * step, z: -half + iy * step };
 }
+
+/* ------------------------------------------------------------------ */
+/*  Wysokość WIDOCZNEJ siatki terenu                                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * terrainHeight() opisuje teren dokładnie, ale narysowana siatka próbkuje go
+ * co 281 m i między wierzchołkami jest płaska. Różnica sięga kilku metrów
+ * (zmierzone: średnio 1,7 m, maksymalnie 11,5 m) — dość, by drzewo postawione
+ * „na terrainHeight" wisiało w powietrzu albo tonęło w zboczu.
+ *
+ * Dlatego wszystko, co ma dotykać ziemi (roślinność, zabudowa, cień samolotu),
+ * ustawiamy na `terrainHeightMesh()` z terrain.js — wysokości TRÓJKĄTA,
+ * po którym stoi. Ta sama funkcja obsługuje kolizje w physics.js, więc
+ * świat widziany i świat dotykany to jedno i to samo.
+ */
 
 /* ------------------------------------------------------------------ */
 /*  Tekstury proceduralne (canvas)                                     */
@@ -108,6 +242,72 @@ function makeCloudTexture() {
   const tex = new THREE.CanvasTexture(cv);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
+}
+
+/**
+ * Faktura terenu — bezszwowy szum w skali ok. 0,6 m/piksel.
+ *
+ * Po co: trójkąt siatki terenu ma bok ~280 m, więc z 1000 m nie ma na ziemi
+ * niczego, o co oko mogłoby „zaczepić" wzrok. Bez drobnych detali nie czuć
+ * ani ruchu, ani wysokości. Tekstura jest celowo nijaka (kontrast ~12 %) —
+ * ma dawać migotanie detalu, nie rysunek.
+ *
+ * Tekstura mnoży się w shaderze przez kolory wierzchołków, więc jej średnia
+ * jasność przyciemniłaby teren. Zwracamy ją razem ze średnią, żeby materiał
+ * mógł się o tyle samo rozjaśnić (patrz buildTerrain).
+ *
+ * Zostaje w przestrzeni liniowej (bez colorSpace = SRGB) — to dane o jasności,
+ * nie barwa, więc średnia zachowuje się przewidywalnie.
+ */
+function makeTerrainDetailTexture() {
+  const S = TERRAIN_DETAIL_SIZE;
+  const cv = newCanvas(S, S);
+  const g = cv.getContext('2d');
+  const img = g.createImageData(S, S);
+  const data = img.data;
+
+  // trzy oktawy o okresach 8/16/32 komórek na kafel — brak dużych plam,
+  // więc powtarzalność kafla nie rzuca się w oczy z powietrza
+  const octaves = [
+    { period: 8, amp: 0.3 },
+    { period: 16, amp: 0.38 },
+    { period: 32, amp: 0.32 },
+  ];
+
+  let sum = 0;
+  const values = new Float32Array(S * S);
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      let v = 0;
+      for (const o of octaves) {
+        v += o.amp * tiledNoise((x * o.period) / S, (y * o.period) / S, o.period);
+      }
+      // v jest w [0,1]; przesuwamy do [1 - k, 1]
+      const lum = 1 - TERRAIN_DETAIL_CONTRAST * 2 * (1 - clamp01(v));
+      values[y * S + x] = lum;
+      sum += lum;
+    }
+  }
+
+  for (let i = 0; i < values.length; i++) {
+    const b = Math.round(clamp01(values[i]) * 255);
+    data[i * 4] = b;
+    data[i * 4 + 1] = b;
+    data[i * 4 + 2] = b;
+    data[i * 4 + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+
+  const tex = new THREE.CanvasTexture(cv);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(TERRAIN_DETAIL_REPEAT, TERRAIN_DETAIL_REPEAT);
+  tex.anisotropy = 8; // three przytnie do możliwości GPU — bez tego ziarno rozmazuje się ukośnie
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+
+  return { tex, mean: sum / values.length };
 }
 
 /** Subtelna „kratka fal" dla wody — animujemy jej offset. */
@@ -352,7 +552,17 @@ function buildTerrain() {
   geo.computeVertexNormals();
   geo.computeBoundingSphere();
 
-  const mat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+  // 4) faktura detalu — mnoży się przez kolory wierzchołków, więc teren
+  //    rozjaśniamy o odwrotność jej średniej jasności (inaczej by pociemniał).
+  const detail = makeTerrainDetailTexture();
+
+  const mat = new THREE.MeshLambertMaterial({
+    vertexColors: true,
+    flatShading: true,
+    map: detail.tex,
+  });
+  mat.color.setScalar(1 / detail.mean);
+
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = 'terrain';
   return mesh;
@@ -593,12 +803,17 @@ function buildClouds() {
   const data = [];
   const half = WORLD_SIZE / 2;
   for (let i = 0; i < CLOUD_COUNT; i++) {
+    const w = 700 + rng() * 2000;
     data.push({
       x: (rng() * 2 - 1) * half,
-      y: CLOUD_MIN_Y + rng() * (CLOUD_MAX_Y - CLOUD_MIN_Y),
+      // rozkład spłaszczony ku dołowi: gęste dolne piętro + rzadkie wysokie kłęby,
+      // dzięki czemu „wyjście nad chmury" zdarza się w typowym locie
+      y: CLOUD_MIN_Y + Math.pow(rng(), CLOUD_LOW_BIAS) * (CLOUD_MAX_Y - CLOUD_MIN_Y),
       z: (rng() * 2 - 1) * half,
-      w: 900 + rng() * 2200,
-      h: 260 + rng() * 420,
+      w,
+      h: w * (0.26 + rng() * 0.16),
+      // wysokość „placka" oglądanego z góry — chmura ma wtedy wyglądać na okrągłą
+      top: w * (0.62 + rng() * 0.22),
       speed: 0.6 + rng() * 0.9,
     });
   }
@@ -606,75 +821,357 @@ function buildClouds() {
 }
 
 /* ------------------------------------------------------------------ */
-/*  6. DRZEWA I SKAŁY (punkty orientacyjne)                            */
+/*  6. ROŚLINNOŚĆ I OBIEKTY REFERENCYJNE                               */
 /* ------------------------------------------------------------------ */
 
-function buildScatter() {
-  const rng = makeRng(0x7bee5);
-  const half = WORLD_SIZE / 2 - 1500;
+/**
+ * Maska lasu — 0 na polach, 1 w środku kompleksu leśnego.
+ * Dwie oktawy: duże „wyspy" (5,4 km) + poszarpanie brzegów (1,5 km).
+ * Dzięki temu drzewa stoją w skupiskach, a nie w równej kratce po całej mapie.
+ */
+function forestMask(x, z) {
+  const a = valueNoise(x / 5400 + 11.3, z / 5400 - 4.1);
+  const b = valueNoise(x / 1500 - 2.7, z / 1500 + 8.9);
+  return smoothstep(0.44, 0.63, a * 0.72 + b * 0.28);
+}
 
-  const trees = [];
-  const rocks = [];
-  const needed = TREE_COUNT + ROCK_COUNT;
-  let guard = 0;
-
-  while (trees.length + rocks.length < needed && guard < needed * 40) {
-    guard++;
-    const x = (rng() * 2 - 1) * half;
-    const z = (rng() * 2 - 1) * half;
-
-    // z dala od lotnisk — żeby nic nie rosło na pasie ani w strefie podejścia
-    let nearAirport = false;
-    for (const ap of AIRPORTS) {
-      if (Math.hypot(x - ap.x, z - ap.z) < ap.flatRadius * 1.4) {
-        nearAirport = true;
-        break;
-      }
-    }
-    if (nearAirport) continue;
-
-    const h = terrainHeight(x, z);
-    if (h < SCATTER_MIN_H || h > SCATTER_MAX_H) continue;
-
-    const target = trees.length < TREE_COUNT ? trees : rocks;
-    target.push({ x, y: h, z, s: 0.7 + rng() * 0.7, rot: rng() * Math.PI * 2 });
+/** Czy punkt leży w kole wokół lotniska (używane tylko dla masztów). */
+function nearAirport(x, z, factor) {
+  for (const ap of AIRPORTS) {
+    if (Math.hypot(x - ap.x, z - ap.z) < ap.flatRadius * factor) return true;
   }
+  return false;
+}
+
+/**
+ * Lotniska w układzie „wzdłuż pasa / w poprzek pasa".
+ * Wektor kursu = (sin h, -cos h), wektor w prawo = (cos h, sin h).
+ * Liczone raz przy ładowaniu modułu — w pętli zostaje samo mnożenie.
+ */
+const RUNWAY_AXES = AIRPORTS.map((ap) => {
+  const r = THREE.MathUtils.degToRad(ap.heading);
+  return {
+    x: ap.x,
+    z: ap.z,
+    fx: Math.sin(r),
+    fz: -Math.cos(r),
+    rx: Math.cos(r),
+    rz: Math.sin(r),
+    half: ap.runwayLength / 2,
+  };
+});
+
+/** Czy punkt leży w korytarzu pasa startowego któregoś z lotnisk. */
+function inRunwayZone(x, z, zone) {
+  for (const ap of RUNWAY_AXES) {
+    const dx = x - ap.x;
+    const dz = z - ap.z;
+    const across = dx * ap.rx + dz * ap.rz;
+    if (across > zone.side || across < -zone.side) continue;
+    const along = dx * ap.fx + dz * ap.fz;
+    if (along < ap.half + zone.end && along > -(ap.half + zone.end)) return true;
+  }
+  return false;
+}
+
+/** Czy wysokość nadaje się pod roślinność (woda / plaża / granica lasu). */
+function vegetationHeightMask(h) {
+  if (h < SCATTER_MIN_H || h > SCATTER_MAX_H) return 0;
+  return (
+    smoothstep(SCATTER_MIN_H, SCATTER_MIN_H + 12, h) *
+    (1 - smoothstep(TREELINE_FADE, SCATTER_MAX_H, h))
+  );
+}
+
+/**
+ * POLE ROZSIEWU — strumieniowanie instancji wokół kamery.
+ *
+ * Decyzja projektowa (było do wyboru: kafle jako osobne meshe albo jedna pula):
+ * jedna pula instancji na całe pole, podzielona na sloty kafli, adresowana
+ * toroidalnie: slot = (cx mod grid, cz mod grid). Zalety w porównaniu
+ * z osobnym InstancedMesh na kafel:
+ *   - stała liczba drawcalli (1 na pole) i stałe zużycie pamięci,
+ *   - zero tworzenia/niszczenia obiektów w pętli gry (brak pracy dla GC),
+ *   - przesunięcie kamery o jeden kafel unieważnia tylko brzegowy rząd kafli,
+ *     a nie całe pole; przeliczamy je po FIELD_BUDGET kafli na klatkę.
+ * Koszt: sloty w rzadkich kaflach (pola, woda) zostają puste — zapisujemy
+ * w nich macierz zerową, czyli zdegenerowany trójkąt, który nie daje pikseli.
+ *
+ * @param {object} o
+ * @param {THREE.InstancedMesh} o.mesh  pula instancji (count = grid² * per)
+ * @param {number} o.cell   bok kafla [m]
+ * @param {number} o.grid   ile kafli na bok (nieparzyste)
+ * @param {number} o.per    ile slotów na kafel
+ * @param {number} o.seed   ziarno RNG — ten sam kafel zawsze wygląda tak samo
+ * @param {(d: THREE.Object3D, x: number, z: number, rng: () => number, w: number) => boolean} o.spawn
+ *        wypełnia `d` i zwraca true, jeśli instancja ma powstać; `w` to waga
+ *        wynikająca z wygaszania przy krawędzi pola (0..1).
+ */
+function createScatterField({ mesh, cell, grid, per, seed, spawn }) {
+  const slots = grid * grid;
+  const r = (grid - 1) / 2;
+  const tries = Math.round(per * SPAWN_TRIES);
+  const UNSET = 0x7fffffff;
+
+  const cellX = new Int32Array(slots).fill(UNSET);
+  const cellZ = new Int32Array(slots).fill(UNSET);
+
+  // kolejność kafli od środka na zewnątrz + waga wygaszania przy krawędzi pola
+  const order = [];
+  for (let dx = -r; dx <= r; dx++) {
+    for (let dz = -r; dz <= r; dz++) {
+      const d = Math.hypot(dx, dz) / (r + 0.5);
+      // pole jest kołem wpisanym w kwadrat: gęstość gaśnie na ostatnich 45 %
+      // promienia, więc granica zalesienia nie rysuje się na ziemi jako okrąg
+      order.push({ dx, dz, d2: dx * dx + dz * dz, w: 1 - smoothstep(0.55, 1.0, d) });
+    }
+  }
+  order.sort((a, b) => a.d2 - b.d2);
 
   const dummy = new THREE.Object3D();
+  // „pusty slot" = zerowa skala, czyli zdegenerowany trójkąt bez pikseli.
+  // Ustawiamy go od razu wszędzie, żeby przed pierwszym update() w buforze
+  // nie siedziały same zera (macierz z w = 0 potrafi dać śmieci w clip space).
+  const zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
+  for (let i = 0; i < mesh.count; i++) mesh.setMatrixAt(i, zeroMatrix);
+  mesh.instanceMatrix.needsUpdate = true;
 
-  // drzewa — stożki (korona) na wspólnej instancji
-  const treeGeo = new THREE.ConeGeometry(26, 90, 6);
-  treeGeo.translate(0, 45, 0); // podstawa w y = 0
-  const treeMat = new THREE.MeshLambertMaterial({ color: 0x24401f, flatShading: true });
-  const treeMesh = new THREE.InstancedMesh(treeGeo, treeMat, Math.max(1, trees.length));
-  treeMesh.name = 'trees';
-  trees.forEach((t, i) => {
-    dummy.position.set(t.x, t.y, t.z);
-    dummy.rotation.set(0, t.rot, 0);
-    dummy.scale.set(t.s, t.s * (0.8 + t.s * 0.4), t.s);
-    dummy.updateMatrix();
-    treeMesh.setMatrixAt(i, dummy.matrix);
+  let centerX = UNSET;
+  let centerZ = UNSET;
+  let queue = 0; // pozycja w `order` — ile kafli już sprawdziliśmy po przesunięciu
+
+  function fillCell(cx, cz, weight) {
+    const slot = mod(cx, grid) * grid + mod(cz, grid);
+    const base = slot * per;
+    const rng = makeRng(seed ^ (Math.imul(cx, 73856093) ^ Math.imul(cz, 19349663)));
+    const ox = cx * cell;
+    const oz = cz * cell;
+
+    let n = 0;
+    for (let k = 0; k < tries && n < per; k++) {
+      const x = ox + (rng() - 0.5) * cell;
+      const z = oz + (rng() - 0.5) * cell;
+      if (spawn(dummy, x, z, rng, weight)) {
+        dummy.updateMatrix();
+        mesh.setMatrixAt(base + n, dummy.matrix);
+        n++;
+      }
+    }
+    for (let k = n; k < per; k++) mesh.setMatrixAt(base + k, zeroMatrix);
+
+    cellX[slot] = cx;
+    cellZ[slot] = cz;
+
+    // wysyłamy na GPU tylko zmieniony fragment bufora (16 floatów na instancję)
+    const attr = mesh.instanceMatrix;
+    if (attr.updateRanges && attr.updateRanges.length > 48) {
+      // za dużo rozłącznych zakresów — taniej przesłać całość
+      attr.clearUpdateRanges();
+    } else if (typeof attr.addUpdateRange === 'function') {
+      attr.addUpdateRange(base * 16, per * 16);
+    }
+    attr.needsUpdate = true;
+  }
+
+  /** @param {number} camX @param {number} camZ */
+  function update(camX, camZ) {
+    const cx0 = Math.round(camX / cell);
+    const cz0 = Math.round(camZ / cell);
+
+    let budget = FIELD_BUDGET;
+    if (cx0 !== centerX || cz0 !== centerZ) {
+      // skok większy niż całe pole (start lotu, zmiana lotniska) — budujemy od razu,
+      // bo „doczytywanie" przez kilkadziesiąt klatek byłoby widoczne jako wyrastanie lasu
+      const jump = Math.max(Math.abs(cx0 - centerX), Math.abs(cz0 - centerZ));
+      centerX = cx0;
+      centerZ = cz0;
+      queue = 0;
+      if (jump > grid) budget = slots;
+    }
+
+    let done = 0;
+    while (queue < order.length && done < budget) {
+      const o = order[queue++];
+      const cx = centerX + o.dx;
+      const cz = centerZ + o.dz;
+      const slot = mod(cx, grid) * grid + mod(cz, grid);
+      if (cellX[slot] === cx && cellZ[slot] === cz) continue; // kafel już aktualny
+      fillCell(cx, cz, o.w);
+      done++;
+    }
+  }
+
+  return { update };
+}
+
+/**
+ * Buduje wszystkie pola rozsiewu: lasy iglaste i liściaste, zagajniki,
+ * głazy oraz obiekty o znanej wielkości (zabudowania, maszty).
+ * Te ostatnie są najtańszym sposobem na pokazanie skali — człowiek ocenia
+ * wysokość, porównując to, co widzi, z przedmiotami o znanym rozmiarze.
+ */
+function buildVegetation() {
+  const meshes = [];
+  const fields = [];
+
+  const addField = (mesh, cfg, seed, spawn) => {
+    mesh.frustumCulled = false; // instancje żyją wokół kamery, bounding sphere i tak by nie ciął
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    meshes.push(mesh);
+    fields.push(createScatterField({ mesh, cell: cfg.cell, grid: cfg.grid, per: cfg.per, seed, spawn }));
+  };
+
+  const capacity = (cfg) => cfg.grid * cfg.grid * cfg.per;
+
+  /* --- drzewa iglaste: stożek bez denka (5 trójkątów) --- */
+  // realna sosna/świerk: 18-34 m wysokości, korona 5-10 m średnicy
+  const coneGeo = new THREE.ConeGeometry(1, 1, 5, 1, true);
+  coneGeo.translate(0, 0.5, 0); // podstawa w y = 0
+  const conifer = new THREE.InstancedMesh(
+    coneGeo,
+    new THREE.MeshLambertMaterial({ color: 0x2b4524, flatShading: true }),
+    capacity(FIELD_CONIFER)
+  );
+  conifer.name = 'trees'; // UWAGA: nazwa jest kontraktem dla weather.js
+  addField(conifer, FIELD_CONIFER, 0x7bee5, (d, x, z, rng, w) => {
+    const mask = forestMask(x, z) * w;
+    if (mask <= 0.02 || rng() > mask) return false;
+    if (inRunwayZone(x, z, CLEAR_TREE)) return false;
+    const h = terrainHeightMesh(x, z);
+    const hm = vegetationHeightMask(h);
+    // iglaste wypierają liściaste wraz z wysokością
+    if (hm <= 0 || rng() > hm * (0.35 + 0.65 * smoothstep(150, 520, h))) return false;
+    const height = 18 + rng() * 16;
+    const radius = 2.4 + rng() * 2.2;
+    d.position.set(x, h - 0.5, z);
+    d.rotation.set((rng() - 0.5) * 0.08, rng() * Math.PI * 2, (rng() - 0.5) * 0.08);
+    d.scale.set(radius, height, radius);
+    return true;
   });
-  treeMesh.instanceMatrix.needsUpdate = true;
-  treeMesh.computeBoundingSphere();
 
-  // skały — ostrosłupy (tetraedry)
-  const rockGeo = new THREE.TetrahedronGeometry(34, 0);
-  rockGeo.translate(0, 16, 0);
-  const rockMat = new THREE.MeshLambertMaterial({ color: 0x5c5a55, flatShading: true });
-  const rockMesh = new THREE.InstancedMesh(rockGeo, rockMat, Math.max(1, rocks.length));
-  rockMesh.name = 'rocks';
-  rocks.forEach((r, i) => {
-    dummy.position.set(r.x, r.y, r.z);
-    dummy.rotation.set(0, r.rot, 0);
-    dummy.scale.set(r.s * 1.2, r.s, r.s * 1.2);
-    dummy.updateMatrix();
-    rockMesh.setMatrixAt(i, dummy.matrix);
+  /* --- drzewa liściaste: ośmiościan jako korona (8 trójkątów) --- */
+  const ballGeo = new THREE.OctahedronGeometry(1, 0);
+  ballGeo.scale(1, 0.85, 1);
+  ballGeo.translate(0, 0.85, 0); // dolny wierzchołek tuż nad ziemią
+  const broadleaf = new THREE.InstancedMesh(
+    ballGeo,
+    new THREE.MeshLambertMaterial({ color: 0x3f6b32, flatShading: true }),
+    capacity(FIELD_BROADLEAF)
+  );
+  broadleaf.name = 'treesBroadleaf';
+  addField(broadleaf, FIELD_BROADLEAF, 0x51eaf, (d, x, z, rng, w) => {
+    // stała składowa 0.07 to pojedyncze drzewa na miedzach i przy drogach —
+    // dzięki niej także nad otwartym polem oko ma do czego przyłożyć skalę
+    // (ok. 35 drzew/km², czyli jedno co ~170 m)
+    const mask = Math.max(forestMask(x, z), 0.07) * w;
+    if (mask <= 0.02 || rng() > mask) return false;
+    if (inRunwayZone(x, z, CLEAR_TREE)) return false;
+    const h = terrainHeightMesh(x, z);
+    const hm = vegetationHeightMask(h);
+    if (hm <= 0 || rng() > hm * (1 - 0.8 * smoothstep(200, 600, h))) return false;
+    const height = 14 + rng() * 11; // 14-25 m
+    const radius = 4 + rng() * 5; // korona 8-18 m średnicy
+    d.position.set(x, h - 0.5, z);
+    d.rotation.set(0, rng() * Math.PI * 2, 0);
+    d.scale.set(radius, height / 1.7, radius);
+    return true;
   });
-  rockMesh.instanceMatrix.needsUpdate = true;
-  rockMesh.computeBoundingSphere();
 
-  return [treeMesh, rockMesh];
+  /* --- zagajniki i krzewy: tylko tuż pod samolotem, dla startu i lądowania --- */
+  const bushGeo = new THREE.TetrahedronGeometry(1, 0);
+  bushGeo.translate(0, 0.6, 0);
+  const bushes = new THREE.InstancedMesh(
+    bushGeo,
+    new THREE.MeshLambertMaterial({ color: 0x4c6b36, flatShading: true }),
+    capacity(FIELD_BUSH)
+  );
+  bushes.name = 'bushes';
+  addField(bushes, FIELD_BUSH, 0xb0527, (d, x, z, rng, w) => {
+    // krzewy rosną i w lesie, i na miedzach — stąd stała składowa
+    const mask = (0.22 + forestMask(x, z) * 0.5) * w;
+    if (rng() > mask) return false;
+    if (inRunwayZone(x, z, CLEAR_BUSH)) return false;
+    const h = terrainHeightMesh(x, z);
+    if (vegetationHeightMask(h) <= 0) return false;
+    const s = 1.6 + rng() * 2.6; // krzak 2-5 m szerokości, 1-4 m wysokości
+    d.position.set(x, h - 0.3, z);
+    d.rotation.set(0, rng() * Math.PI * 2, 0);
+    d.scale.set(s, s * (0.5 + rng() * 0.4), s);
+    return true;
+  });
+
+  /* --- głazy: wysoko i tam, gdzie kończy się las --- */
+  const rockGeo = new THREE.TetrahedronGeometry(1, 0);
+  rockGeo.translate(0, 0.45, 0);
+  const rocks = new THREE.InstancedMesh(
+    rockGeo,
+    new THREE.MeshLambertMaterial({ color: 0x5c5a55, flatShading: true }),
+    capacity(FIELD_ROCK)
+  );
+  rocks.name = 'rocks';
+  addField(rocks, FIELD_ROCK, 0x3c0a1, (d, x, z, rng, w) => {
+    if (rng() > w) return false;
+    if (inRunwayZone(x, z, CLEAR_ROCK)) return false;
+    const h = terrainHeightMesh(x, z);
+    if (h < SCATTER_MIN_H) return false;
+    // im wyżej, tym więcej skał; na nizinach pojedyncze głazy
+    if (rng() > 0.12 + 0.88 * smoothstep(500, 1400, h)) return false;
+    const s = 4 + rng() * 9; // głaz 6-20 m szerokości i do 13 m wysokości — nie wieżowiec
+    d.position.set(x, h - 1, z);
+    d.rotation.set(rng() * 0.4, rng() * Math.PI * 2, rng() * 0.4);
+    d.scale.set(s * 1.3, s, s * 1.3);
+    return true;
+  });
+
+  /* --- zabudowania: pudełka o znanym rozmiarze (dom/stodoła) --- */
+  const farmGeo = new THREE.BoxGeometry(1, 1, 1);
+  farmGeo.translate(0, 0.5, 0);
+  const farms = new THREE.InstancedMesh(
+    farmGeo,
+    new THREE.MeshLambertMaterial({ color: 0xd6cdba, flatShading: true }),
+    capacity(FIELD_FARM)
+  );
+  farms.name = 'farms';
+  addField(farms, FIELD_FARM, 0xfa12b, (d, x, z, rng, w) => {
+    if (rng() > w) return false;
+    if (inRunwayZone(x, z, CLEAR_FARM) || nearAirport(x, z, 0.8)) return false;
+    // zabudowa trzyma się otwartego terenu, nie środka lasu
+    if (rng() > 1 - forestMask(x, z) * 0.85) return false;
+    const h = terrainHeightMesh(x, z);
+    if (h < 8 || h > 700) return false;
+    d.position.set(x, h, z);
+    d.rotation.set(0, rng() * Math.PI * 2, 0);
+    d.scale.set(10 + rng() * 16, 5 + rng() * 5, 8 + rng() * 10); // 10-26 m x 5-10 m x 8-18 m
+    return true;
+  });
+
+  /* --- maszty: pionowy wzorzec wysokości widoczny z kilku kilometrów --- */
+  const mastGeo = new THREE.CylinderGeometry(1, 1, 1, 4, 1, true);
+  mastGeo.translate(0, 0.5, 0);
+  const masts = new THREE.InstancedMesh(
+    mastGeo,
+    new THREE.MeshLambertMaterial({ color: 0x9aa3ad, flatShading: true }),
+    capacity(FIELD_MAST)
+  );
+  masts.name = 'masts';
+  addField(masts, FIELD_MAST, 0x2ba57, (d, x, z, rng, w) => {
+    if (rng() > w * 0.75) return false;
+    if (nearAirport(x, z, AP_CLEAR_MAST)) return false;
+    const h = terrainHeightMesh(x, z);
+    if (h < 40) return false;
+    d.position.set(x, h, z);
+    d.rotation.set(0, rng() * Math.PI * 2, 0);
+    const height = 45 + rng() * 35; // 45-80 m — tyle, ile maszt radiowy
+    d.scale.set(1.1, height, 1.1);
+    return true;
+  });
+
+  /** Przelicza kafle wokół kamery. Wołane raz na klatkę z world.update. */
+  function update(camX, camZ) {
+    for (const f of fields) f.update(camX, camZ);
+  }
+
+  return { meshes, update };
 }
 
 /* ------------------------------------------------------------------ */
@@ -747,8 +1244,9 @@ export function createWorld(scene) {
   const clouds = buildClouds();
   root.add(clouds.mesh);
 
-  /* --- drzewa i skały --- */
-  for (const m of buildScatter()) root.add(m);
+  /* --- roślinność i obiekty referencyjne (strumieniowane wokół kamery) --- */
+  const vegetation = buildVegetation();
+  for (const m of vegetation.meshes) root.add(m);
 
   /* --- cień samolotu --- */
   const shadowGeo = new THREE.CircleGeometry(1, 24);
@@ -768,6 +1266,8 @@ export function createWorld(scene) {
   /* ---------------- stan i narzędzia pętli ---------------- */
 
   const cloudDummy = new THREE.Object3D();
+  // kolejność YXZ: najpierw obrót w poziomie (yaw), potem dokręcenie w pionie (pitch)
+  cloudDummy.rotation.order = 'YXZ';
   const halfWorld = WORLD_SIZE / 2;
   let destinationId = null;
 
@@ -801,21 +1301,45 @@ export function createWorld(scene) {
     }
     water.material.opacity = 0.84 + Math.sin(t * 0.5) * 0.02;
 
-    // --- chmury: dryf + billboard tylko wokół osi Y ---
+    // --- pozycja obserwatora: na niej opiera się roślinność i billboardy ---
     let camX = 0;
+    let camY = 0;
     let camZ = 0;
     if (camera) {
       camX = camera.position.x;
+      camY = camera.position.y;
       camZ = camera.position.z;
+    } else if (aircraftPosition) {
+      camX = aircraftPosition.x;
+      camY = aircraftPosition.y;
+      camZ = aircraftPosition.z;
     }
+
+    // --- roślinność: doładowanie kafli wokół obserwatora ---
+    vegetation.update(camX, camZ);
+
+    /* --- chmury: dryf + billboard zwrócony do kamery także w pionie ---
+     * Billboard obracany wyłącznie wokół Y znikał, gdy patrzyło się na niego
+     * z góry (płaszczyzna ustawiała się krawędzią do oka) — czyli dokładnie
+     * wtedy, gdy przelot nad chmurami miał pokazywać wysokość. Teraz chmura
+     * dokręca się też w pionie, a jej „wysokość" rośnie do szerokości placka,
+     * więc z góry wygląda jak okrągły kłąb, a z boku jak spłaszczona ławica. */
     const shift = CLOUD_DRIFT * dt;
     for (let i = 0; i < clouds.data.length; i++) {
       const c = clouds.data[i];
       c.x += shift * c.speed;
       if (c.x > halfWorld) c.x -= WORLD_SIZE; // zawijanie mapy
+
+      const dx = camX - c.x;
+      const dy = camY - c.y;
+      const dz = camZ - c.z;
+      const dh = Math.max(1, Math.hypot(dx, dz));
+      const pitch = -Math.atan2(dy, dh);
+      const up = Math.min(1, Math.abs(dy) / Math.hypot(dh, dy));
+
       cloudDummy.position.set(c.x, c.y, c.z);
-      cloudDummy.rotation.set(0, Math.atan2(camX - c.x, camZ - c.z), 0);
-      cloudDummy.scale.set(c.w, c.h, 1);
+      cloudDummy.rotation.set(pitch, Math.atan2(dx, dz), 0);
+      cloudDummy.scale.set(c.w, c.h + (c.top - c.h) * up, 1);
       cloudDummy.updateMatrix();
       clouds.mesh.setMatrixAt(i, cloudDummy.matrix);
     }
@@ -828,7 +1352,9 @@ export function createWorld(scene) {
 
     // --- cień samolotu na terenie ---
     if (aircraftPosition) {
-      const gh = terrainHeight(aircraftPosition.x, aircraftPosition.z);
+      // cień kładziemy na WIDOCZNEJ siatce — tą samą funkcją, którą liczy fizyka,
+      // więc nie tonie w zboczu, a jego zanikanie zgadza się z odczytem RA na HUD-zie
+      const gh = terrainHeightMesh(aircraftPosition.x, aircraftPosition.z);
       const agl = aircraftPosition.y - gh;
       if (agl > 2 && agl < SHADOW_MAX_AGL && gh > SEA_LEVEL - 2) {
         const fade = 1 - agl / SHADOW_MAX_AGL;

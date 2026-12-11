@@ -9,6 +9,14 @@
  *   pitch = +1  -> dziób w górę   (klawisz S / strzałka w dół)
  *   roll  = +1  -> przechył w prawo (klawisz D / strzałka w prawo)
  *   yaw   = +1  -> ogon w prawo   (klawisz E)
+ *
+ * KONTRAKT Z physics.js (ważne!)
+ *   physics.js rozpoznaje „drążek w neutrum" testem `Math.abs(ctrl.roll) < 0.05`.
+ *   Dlatego ten moduł gwarantuje, że osie sterowe NIGDY nie oddają wartości
+ *   z przedziału (0, 0.05) — po zwolnieniu klawisza oś dochodzi do DOKŁADNIE 0
+ *   (patrz AXIS_SNAP i CONTROL_DEADZONE). Bez tego resztkowe wychylenie rzędu
+ *   0,02-0,04 w nieskończoność obracałoby samolot, a tłumienie przechyłu po
+ *   stronie fizyki nigdy by się nie załączyło.
  */
 
 /* ------------------------------------------------------------------ */
@@ -24,6 +32,16 @@ const STICK_DEADZONE = 0.08; // martwa strefa drążka (8%)
 
 const MAX_DT = 0.1;        // zabezpieczenie przed skokiem po przełączeniu karty
 
+// Poniżej tej wartości oś wracająca do neutrum jest przyciągana do DOKŁADNIE zera.
+const AXIS_SNAP = 0.02;
+// Martwa strefa wyjściowa: `controls` nigdy nie odda mikroskopijnego wychylenia.
+// Musi być >= progu neutrum z physics.js (0,05), inaczej resztka osi obraca
+// samolot, a fizyka uznaje ją za „pilot trzyma drążek" i nie tłumi przechyłu.
+const CONTROL_DEADZONE = 0.05;
+// Po tylu sekundach bez żadnego zdarzenia klawiatury, przy braku fokusu okna,
+// uznajemy klawisz za „martwy" (zgubiony keyup) i zwalniamy go.
+const STUCK_KEY_TIMEOUT = 1.5;
+
 /* ------------------------------------------------------------------ */
 /*  Pomocnicze                                                          */
 /* ------------------------------------------------------------------ */
@@ -35,15 +53,21 @@ function clamp(v, a, b) {
 /** Wygładzone dojście osi do wartości docelowej. */
 function approach(current, target, dt) {
   if (target === 0) {
+    if (current === 0) return 0;
     const step = AXIS_RELEASE * dt;
-    if (current > 0) return Math.max(0, current - step);
-    if (current < 0) return Math.min(0, current + step);
-    return 0;
+    const next = current > 0 ? Math.max(0, current - step) : Math.min(0, current + step);
+    // Przyciąganie do zera — oś ma skończyć na dokładnym 0, a nie na resztce.
+    return Math.abs(next) <= AXIS_SNAP ? 0 : next;
   }
   const step = AXIS_ATTACK * dt;
   if (current < target) return Math.min(target, current + step);
   if (current > target) return Math.max(target, current - step);
   return target;
+}
+
+/** Ucina mikroskopijne wychylenia — patrz KONTRAKT Z physics.js w nagłówku. */
+function deadzone(v) {
+  return Math.abs(v) < CONTROL_DEADZONE ? 0 : v;
 }
 
 /** Wybiera „silniejsze" źródło osi — dzięki temu dotyk i klawiatura nie walczą ze sobą. */
@@ -94,6 +118,11 @@ export function createInput() {
 
   const keys = new Set(); // aktualnie wciśnięte kody klawiszy
 
+  // Zegar modułu (narastany z dt) i znacznik ostatniego zdarzenia klawiatury —
+  // na ich podstawie wykrywamy „martwe" klawisze po zgubionym keyup.
+  let clockS = 0;
+  let lastKeyEventS = 0;
+
   const actions = { gear: false, flaps: false, view: false, pause: false, timewarp: false };
 
   const controls = { pitch: 0, roll: 0, yaw: 0, throttle: 0, brakes: false };
@@ -126,6 +155,18 @@ export function createInput() {
 
   /* ----------------------- klawiatura ------------------------ */
 
+  // Modyfikatory traktujemy osobno: one jako jedyne mogą zostać w zbiorze,
+  // gdy czyścimy stan po wciśnięciu Cmd/Win.
+  const MODIFIERS = new Set([
+    'ShiftLeft', 'ShiftRight',
+    'ControlLeft', 'ControlRight',
+    'AltLeft', 'AltRight',
+    'MetaLeft', 'MetaRight', 'OSLeft', 'OSRight',
+  ]);
+
+  const isMetaKey = (id) =>
+    id === 'MetaLeft' || id === 'MetaRight' || id === 'OSLeft' || id === 'OSRight';
+
   /** Normalizuje zdarzenie do stabilnego identyfikatora klawisza. */
   function keyId(e) {
     const c = e.code;
@@ -150,6 +191,7 @@ export function createInput() {
     if (isTypingTarget(e.target)) return;
 
     const id = keyId(e);
+    lastKeyEventS = clockS;
 
     // Pauza działa zawsze — także gdy sterowanie jest wyłączone.
     if (id === 'Escape' || id === 'KeyP') {
@@ -159,6 +201,21 @@ export function createInput() {
     }
 
     if (!enabled) return;
+
+    // --- ochrona przed zgubionym keyup (macOS: Cmd, Windows: klawisz Win) ---
+    // Gdy trzymany jest Cmd/Win, przeglądarka NIE wysyła keyup dla zwykłych
+    // klawiszy. Klawisz zostałby w zbiorze na zawsze, a oś sterowa utknęłaby
+    // na ±1 — samolot kręciłby się w nieskończoność po puszczeniu klawisza.
+    if (isMetaKey(id)) {
+      releaseNonModifiers();
+      keys.add(id);
+      return;
+    }
+    if (e.metaKey && !MODIFIERS.has(id)) {
+      // skrót systemowy (Cmd+R, Cmd+S, Cmd+Tab...) — nie rejestrujemy go wcale
+      releaseNonModifiers();
+      return;
+    }
 
     // Blokada przewijania strony strzałkami i spacją.
     if (id === 'Space' || id.indexOf('Arrow') === 0) e.preventDefault();
@@ -184,13 +241,27 @@ export function createInput() {
 
   function onKeyUp(e) {
     const id = keyId(e);
+    lastKeyEventS = clockS;
     keys.delete(id);
     if (id === 'Space') kbBrake = false;
+    // Po puszczeniu Cmd/Win czyścimy resztę — keyupy dla klawiszy wciśniętych
+    // w trakcie trzymania Cmd nigdy nie dotrą.
+    if (isMetaKey(id)) releaseNonModifiers();
   }
 
   /** Zwalnia wszystkie klawisze (np. po utracie fokusu okna). */
   function releaseKeys() {
     keys.clear();
+    kbBrake = false;
+  }
+
+  /** Zwalnia wszystko poza modyfikatorami (ratunek po zgubionych keyupach). */
+  function releaseNonModifiers() {
+    const stuck = [];
+    keys.forEach((id) => {
+      if (!MODIFIERS.has(id)) stuck.push(id);
+    });
+    stuck.forEach((id) => keys.delete(id));
     kbBrake = false;
   }
 
@@ -346,13 +417,50 @@ export function createInput() {
     tBrake = false;
   }
 
+  /** Pełne rozbrojenie wejścia: klawisze + dotyk + osie wygładzane. */
+  function releaseAll() {
+    releaseKeys();
+    releaseTouch();
+    kbPitch = 0;
+    kbRoll = 0;
+    kbYaw = 0;
+    controls.pitch = 0;
+    controls.roll = 0;
+    controls.yaw = 0;
+    controls.brakes = false;
+  }
+
+  /** pointerup/pointercancel, które NIE trafiły w swój element (drążek ukryty,
+   *  palec zjechał poza kontrolkę, nie udało się przechwycić wskaźnika). */
+  function onWindowPointerUp(e) {
+    if (stickPointer !== null && stickPointer === e.pointerId) stickUp(e);
+    if (throttlePointer !== null && throttlePointer === e.pointerId) throttleUp(e);
+    if (heldButtons.has(e.pointerId)) btnUp(e);
+  }
+
   /* --------------------- podpięcie nasłuchów ------------------ */
   /* wykonywane dokładnie raz, przy tworzeniu instancji            */
 
   if (win) {
     win.addEventListener('keydown', onKeyDown, { passive: false });
     win.addEventListener('keyup', onKeyUp);
-    win.addEventListener('blur', releaseKeys);
+    // Utrata fokusu / ukrycie karty: wszystko ma natychmiast wrócić do neutrum.
+    win.addEventListener('blur', releaseAll);
+    win.addEventListener('focus', releaseAll);
+    win.addEventListener('pagehide', releaseAll);
+    // Siatka bezpieczeństwa dla kontrolek dotykowych.
+    win.addEventListener('pointerup', onWindowPointerUp);
+    win.addEventListener('pointercancel', onWindowPointerUp);
+    // Klik w pole tekstowe (np. czat / ustawienia) — klawisze idą gdzie indziej.
+    win.addEventListener('pointerdown', (e) => {
+      if (isTypingTarget(e.target)) releaseKeys();
+    });
+  }
+
+  if (doc) {
+    doc.addEventListener('visibilitychange', () => {
+      if (doc.hidden) releaseAll();
+    });
   }
 
   if (stickEl) {
@@ -391,6 +499,23 @@ export function createInput() {
 
   function update(dt) {
     const step = clamp(dt || 0, 0, MAX_DT);
+    clockS += step;
+
+    // --- strażnik „martwego klawisza" ---------------------------------
+    // Jeżeli karta jest ukryta albo okno nie ma fokusu, a od ostatniego
+    // zdarzenia klawiatury minął już rozsądny czas, to trzymany klawisz jest
+    // zgubiony (nie dostaniemy dla niego keyup) — zwalniamy go.
+    if (keys.size > 0 && doc) {
+      if (doc.hidden) {
+        releaseKeys();
+      } else if (
+        typeof doc.hasFocus === 'function' &&
+        !doc.hasFocus() &&
+        clockS - lastKeyEventS > STUCK_KEY_TIMEOUT
+      ) {
+        releaseKeys();
+      }
+    }
 
     // --- osie klawiatury: płynne narastanie / powrót ---
     let targetPitch = 0;
@@ -416,10 +541,10 @@ export function createInput() {
     if (thrDelta !== 0) throttle = clamp(throttle + thrDelta * THROTTLE_RATE * step, 0, 1);
     paintThrottle();
 
-    // --- złożenie źródeł ---
-    controls.pitch = clamp(strongest(kbPitch, tPitch), -1, 1);
-    controls.roll = clamp(strongest(kbRoll, tRoll), -1, 1);
-    controls.yaw = clamp(strongest(kbYaw, tYaw), -1, 1);
+    // --- złożenie źródeł (z martwą strefą wyjściową) ---
+    controls.pitch = deadzone(clamp(strongest(kbPitch, tPitch), -1, 1));
+    controls.roll = deadzone(clamp(strongest(kbRoll, tRoll), -1, 1));
+    controls.yaw = deadzone(clamp(strongest(kbYaw, tYaw), -1, 1));
     controls.throttle = clamp(throttle, 0, 1);
     controls.brakes = kbBrake || tBrake;
 
@@ -448,15 +573,16 @@ export function createInput() {
   }
 
   function reset() {
+    // Moduł jest singletonem — stan przeżywa restart lotu, więc zerujemy
+    // tu JAWNIE oba zestawy osi (klawiatura i dotyk) oraz wskaźniki.
     kbPitch = kbRoll = kbYaw = 0;
-    tYaw = 0;
+    tPitch = tRoll = tYaw = 0;
     tBrake = false;
-    releaseKeys();
-    releaseTouch();
-    controls.pitch = 0;
-    controls.roll = 0;
-    controls.yaw = 0;
-    controls.brakes = false;
+    kbBrake = false;
+    stickPointer = null;
+    throttlePointer = null;
+    lastKeyEventS = clockS;
+    releaseAll();
     consumeActions();
   }
 
@@ -464,16 +590,11 @@ export function createInput() {
     const next = !!v;
     if (next === enabled) return;
     enabled = next;
-    if (!enabled) {
-      // nic nie może „zostać wciśnięte" po wejściu do menu / pauzy
-      kbPitch = kbRoll = kbYaw = 0;
-      releaseKeys();
-      releaseTouch();
-      controls.pitch = 0;
-      controls.roll = 0;
-      controls.yaw = 0;
-      controls.brakes = false;
-    }
+    // Nic nie może „zostać wciśnięte" ani przy wejściu do menu / pauzy,
+    // ani przy powrocie do lotu (po pauzie klawisz mógł zostać puszczony
+    // poza zasięgiem nasłuchu).
+    releaseAll();
+    lastKeyEventS = clockS;
   }
 
   function showTouchUI(v) {

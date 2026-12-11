@@ -70,6 +70,115 @@ export function terrainHeight(x, z) {
   return h;
 }
 
+/* ---------- powierzchnia RENDEROWANA (siatka terenu) ---------- */
+
+/**
+ * Liczba segmentów siatki terenu na bok mapy.
+ *
+ * ⚠ UWAGA — MUSI być identyczna z `TERRAIN_SEGMENTS` w world.js (funkcja
+ * `buildTerrain`). Jeżeli ktoś zmieni jedną z tych wartości bez drugiej,
+ * fizyka znów zacznie liczyć inny teren niż ten, który widzi gracz, i samolot
+ * będzie przenikał przez góry albo lewitował nad szczytami.
+ *
+ * Powód istnienia tej stałej: world.js buduje teren jako PlaneGeometry
+ * o skończonej liczbie segmentów. Wysokości wierzchołków biorą się
+ * z `terrainHeight()`, ale POMIĘDZY wierzchołkami renderowany jest płaski
+ * trójkąt — nie gładka funkcja. Fizyka musi pytać dokładnie o ten trójkąt.
+ */
+export const TERRAIN_SEGMENTS = 320;
+
+const TERRAIN_STEP = WORLD_SIZE / TERRAIN_SEGMENTS; // bok komórki ≈ 281 m
+const TERRAIN_HALF = WORLD_SIZE / 2;
+const VERTS_PER_ROW = TERRAIN_SEGMENTS + 1;
+
+/**
+ * Pamięć podręczna wysokości wierzchołków kraty. Kluczem jest indeks
+ * wierzchołka (iz * VERTS_PER_ROW + ix), więc zbiór jest z natury ograniczony
+ * do 321×321 ≈ 103 tys. wpisów — czyli tyle, ile liczy cała siatka terenu.
+ * `terrainHeight()` to fbm z kilkoma oktawami, a kolizja wielopunktowa odpytuje
+ * teren kilkanaście razy na krok fizyki — bez cache byłoby to zauważalnie drogie.
+ */
+const _vertexCache = new Map();
+const VERTEX_CACHE_LIMIT = 150000; // bezpiecznik, gdyby ktoś podniósł segmenty
+
+function vertexHeight(ix, iz) {
+  const key = iz * VERTS_PER_ROW + ix;
+  const cached = _vertexCache.get(key);
+  if (cached !== undefined) return cached;
+  const h = terrainHeight(-TERRAIN_HALF + ix * TERRAIN_STEP, -TERRAIN_HALF + iz * TERRAIN_STEP);
+  if (_vertexCache.size >= VERTEX_CACHE_LIMIT) _vertexCache.clear();
+  _vertexCache.set(key, h);
+  return h;
+}
+
+/** Współrzędne komórki kraty + położenie wewnątrz niej dla punktu (x, z). */
+function cellOf(x, z) {
+  const gx = (x + TERRAIN_HALF) / TERRAIN_STEP;
+  const gz = (z + TERRAIN_HALF) / TERRAIN_STEP;
+  let ix = Math.floor(gx);
+  let iz = Math.floor(gz);
+  // poza mapą trzymamy się skrajnej komórki — teren nie „znika" za krawędzią
+  if (ix < 0) ix = 0;
+  else if (ix > TERRAIN_SEGMENTS - 1) ix = TERRAIN_SEGMENTS - 1;
+  if (iz < 0) iz = 0;
+  else if (iz > TERRAIN_SEGMENTS - 1) iz = TERRAIN_SEGMENTS - 1;
+  return { ix, iz, fx: gx - ix, fz: gz - iz };
+}
+
+/**
+ * Wysokość POWIERZCHNI RENDEROWANEJ w punkcie (x, z) — dokładnie to, po czym
+ * ślizga się wzrok gracza. Interpolacja po WŁAŚCIWYM trójkącie, nie biliniowa.
+ *
+ * Podział kwadratu w PlaneGeometry (three.js, `PlaneGeometry.js`):
+ *   a = ix     + (seg+1) * iz
+ *   b = ix     + (seg+1) * (iz+1)
+ *   c = (ix+1) + (seg+1) * (iz+1)
+ *   d = (ix+1) + (seg+1) * iz
+ *   indices.push(a, b, d);  indices.push(b, c, d);
+ * Przekątna łączy więc b = (ix, iz+1) z d = (ix+1, iz), czyli biegnie wzdłuż
+ * linii fx + fz = 1 (antyprzekątna komórki).
+ *   • trójkąt A = (a, b, d) zajmuje obszar fx + fz ≤ 1,
+ *   • trójkąt B = (b, c, d) zajmuje obszar fx + fz ≥ 1.
+ * Mapowanie indeksów na świat jest zgodne z `_vertexToWorld()` w world.js:
+ * x rośnie z ix, z rośnie z iz (po `geo.rotateX(-PI/2)`).
+ */
+export function terrainHeightMesh(x, z) {
+  const { ix, iz, fx, fz } = cellOf(x, z);
+  const h00 = vertexHeight(ix, iz);
+  const h10 = vertexHeight(ix + 1, iz);
+  const h01 = vertexHeight(ix, iz + 1);
+  if (fx + fz <= 1) {
+    // trójkąt A — płaszczyzna przez (0,0), (0,1), (1,0)
+    return h00 + fx * (h10 - h00) + fz * (h01 - h00);
+  }
+  // trójkąt B — płaszczyzna przez (0,1), (1,1), (1,0)
+  const h11 = vertexHeight(ix + 1, iz + 1);
+  return h11 + (1 - fx) * (h01 - h11) + (1 - fz) * (h10 - h11);
+}
+
+/**
+ * Nachylenie renderowanej ścianki terenu pod punktem (x, z) — tangens kąta
+ * (0 = płasko, 1 = 45°). Liczone z tego samego trójkąta, po którym interpoluje
+ * `terrainHeightMesh`, więc jest DOKŁADNE, a nie przybliżone różnicami skończonymi.
+ */
+export function terrainSlopeMesh(x, z) {
+  const { ix, iz, fx, fz } = cellOf(x, z);
+  const h00 = vertexHeight(ix, iz);
+  const h10 = vertexHeight(ix + 1, iz);
+  const h01 = vertexHeight(ix, iz + 1);
+  let dhdx;
+  let dhdz;
+  if (fx + fz <= 1) {
+    dhdx = (h10 - h00) / TERRAIN_STEP;
+    dhdz = (h01 - h00) / TERRAIN_STEP;
+  } else {
+    const h11 = vertexHeight(ix + 1, iz + 1);
+    dhdx = (h11 - h01) / TERRAIN_STEP;
+    dhdz = (h11 - h10) / TERRAIN_STEP;
+  }
+  return Math.hypot(dhdx, dhdz);
+}
+
 /** Kolor terenu zależny od wysokości i nachylenia (zwraca [r,g,b] 0..1). */
 export function terrainColor(h, slope) {
   let c;
