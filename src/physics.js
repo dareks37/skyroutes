@@ -180,7 +180,14 @@ export class FlightModel {
     this.heading = 0; // radiany, 0 = północ
 
     // współczynnik oporu dobrany tak, by pełny ciąg dawał maxSpeed w locie poziomym
-    this.dragCoef = this.perf.thrust / (this.perf.maxSpeed * this.perf.maxSpeed);
+    /* Mnożnik ciągu na potrzeby rozgrywki. Prawdziwy rozbieg trwa 30-60 s
+     * i w grze jest po prostu nudny — gracz patrzy, jak pas powoli się
+     * przewija. Podbijamy ciąg, ale JEDNOCZEŚNIE opór (niżej), więc
+     * prędkość maksymalna w locie poziomym zostaje taka, jak w `perf`.
+     * Zmienia się wyłącznie przyspieszenie przy małych prędkościach. */
+    this.thrustScale = 1.7;
+    const effThrust = this.perf.thrust * this.thrustScale;
+    this.dragCoef = effThrust / (this.perf.maxSpeed * this.perf.maxSpeed);
 
     this.lastTouchdown = null;
     /** @type {{reason:string, point:string, speed:number, slope:number}|null} */
@@ -493,7 +500,7 @@ export class FlightModel {
     this._updateReverse(dt, ctrl);
 
     // opóźnienie reakcji silników
-    const spoolRate = 1 / (perf.mass > 200000 ? 4.5 : 2.5);
+    const spoolRate = 1 / (perf.mass > 200000 ? 3.0 : 1.8); // szybsze rozkręcanie silników
     this.spool += clamp(this.throttle - this.spool, -spoolRate * dt, spoolRate * dt);
 
     const rho = airDensity(this.position.y);
@@ -506,7 +513,7 @@ export class FlightModel {
     // żeby rewers nigdy nie zaczął cofać samolotu.
     const revFade = clamp(this.speed / REVERSE_FADE_SPEED, 0, 1);
     const revFactor = 1 - this.reverse * revFade * (1 + (perf.reverseEfficiency ?? 0.4));
-    const thrust = this.spool * perf.thrust * Math.pow(rho, 0.85) * revFactor;
+    const thrust = this.spool * perf.thrust * this.thrustScale * Math.pow(rho, 0.85) * revFactor;
 
     let dragMul = 1;
     if (this.gearDown) dragMul += 0.35;
@@ -522,7 +529,7 @@ export class FlightModel {
     let accel = (thrust - drag) / perf.mass - (this.onGround ? 0 : G * _fwd.y);
 
     if (this.onGround) {
-      accel -= 0.9; // opór toczenia
+      accel -= 0.45; // opór toczenia
       // Skuteczność hamulców kół zależy od tego, ile ciężaru faktycznie na
       // nich spoczywa (patrz `_wheelLoad`). Na postoju (v = 0) docisk wynosi
       // 1,0, więc hamulec postojowy ma pełną siłę jak dotąd.

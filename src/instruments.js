@@ -535,6 +535,27 @@ export function createInstruments(opts) {
     const w = window.innerWidth || 1280;
     const h = window.innerHeight || 800;
     applyScale(clamp(Math.min(w / 1200, h / 880), 0.44, 1));
+    spreadToEdges(w);
+  }
+
+  /** Szerokość pojedynczego panelu przyrządu w pikselach CSS (patrz reguła .inst-panel). */
+  const PANEL_W = 190;
+
+  /**
+   * Na wąskim ekranie (telefon w poziomie) stała szczelina 280 px po
+   * przeskalowaniu kurczy się razem z przyrządami i oba panele lądują tuż
+   * przy samolocie, zasłaniając to, na co gracz patrzy. Rozsuwamy je wtedy
+   * do krawędzi: szczelinę liczymy tak, by po przemnożeniu przez skalę
+   * wypełniła całą szerokość okna pomniejszoną o panele i margines.
+   * Na szerokich ekranach wracamy do wartości z arkusza stylów, bo tam
+   * stała szczelina jest korytarzem dla wskaźnika ILS.
+   */
+  function spreadToEdges(w) {
+    if (!wrap || !wrap.style) return;
+    if (w >= 1000) { wrap.style.gap = ''; return; }
+    const margin = 12;
+    const want = (w - margin * 2) / scale - PANEL_W * 2;
+    wrap.style.gap = `${Math.max(120, Math.round(want))}px`;
   }
 
   function applyScale(s) {
