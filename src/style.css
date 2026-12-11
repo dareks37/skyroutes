@@ -388,7 +388,11 @@ button.primary {
    dublują komunikaty), a prawy wraca — zmniejszony i przeniesiony pod
    wysokościomierz w prawym górnym rogu. Środek ekranu i boki na wysokości
    połowy zostają wolne dla przyrządów z instruments.js. */
-@media (max-height: 460px) {
+/* Układ „telefon”: nie opieramy się na samej wysokości okna, bo Android
+   w poziomie bywa wyższy niż 560 px i dostawał wtedy układ komputerowy
+   (dwie kolumny przycisków, pasek mocy wchodzący na busolę).
+   `pointer: coarse` oznacza sterowanie palcem — to właściwe kryterium. */
+@media (max-height: 460px), (pointer: coarse) and (max-width: 1400px) {
   .hud-left { display: none; }
 
   /* Jedyne wolne miejsce na ekranie 844x390 to pasek u góry między busolą
@@ -430,7 +434,7 @@ button.primary {
 }
 
 /* Bardzo niskie ekrany (starsze telefony) — mapa jeszcze mniejsza. */
-@media (max-height: 380px) {
+@media (max-height: 380px), (pointer: coarse) and (max-width: 820px) {
   #minimap { width: 72px; height: 72px; }
 }
 
@@ -438,7 +442,7 @@ button.primary {
    Dziewięć przycisków w dwóch kolumnach robiło wysoką, wąską kolumnę sięgającą
    połowy ekranu. Trzy kolumny mieszczą je w kwadracie obok suwaka ciągu,
    zostawiając wolny środek na komunikaty i widok z kabiny. */
-@media (max-height: 560px) {
+@media (max-height: 560px), (pointer: coarse) and (max-width: 1400px) {
   #touchBtns {
     grid-template-columns: repeat(3, 1fr);
     gap: 5px;
