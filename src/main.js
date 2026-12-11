@@ -447,29 +447,45 @@ pwa.installPromptUi();  // dyskretny baner „Dodaj do ekranu głównego"
 (function konfigurujPrzyciskInstalacji() {
   const btn = document.getElementById('installBtn');
   const hint = document.getElementById('installHint');
+  const label = document.getElementById('installLabel');
   if (!btn || !hint) return;
 
-  const iOS = /iPad|iPhone|iPod/.test(navigator.userAgent || '') && !window.MSStream;
-  const dotyk = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+  const ua = navigator.userAgent || '';
+  const iOS = /iPad|iPhone|iPod/.test(ua) && !window.MSStream;
+  const android = /Android/.test(ua);
 
+  /* Sekcja instalacji jest widoczna ZAWSZE poza trybem aplikacji.
+   * Pierwsza wersja pokazywała ją tylko wtedy, gdy przeglądarka sama
+   * zgłosiła gotowość do instalacji — a Chrome tego nie robi, gdy uzna,
+   * że aplikacja jest już zainstalowana. Gracz zostawał wtedy bez żadnej
+   * wskazówki, bo warunek, od którego wszystko zależało, nigdy nie zachodził. */
   function odswiez() {
-    if (pwa.isStandalone) {           // już uruchomione jako aplikacja
+    if (pwa.isStandalone) {
       btn.classList.add('hidden');
       hint.classList.add('hidden');
       return;
     }
-    if (pwa.canInstall) {             // Android/Chrome: instalacja jednym kliknięciem
+
+    hint.classList.remove('hidden');
+
+    if (pwa.canInstall) {
       btn.classList.remove('hidden');
-      hint.classList.add('hidden');
-    } else if (dotyk) {               // iOS albo wyciszona propozycja — instrukcja ręczna
-      btn.classList.add('hidden');
-      hint.classList.remove('hidden');
-      hint.textContent = iOS
-        ? 'Aby grać offline: dotknij dolnej krawędzi ekranu, wybierz Udostępnij, a potem „Do ekranu głównego”.'
-        : 'Aby grać offline: menu przeglądarki (⋮) → „Zainstaluj aplikację” lub „Dodaj do ekranu głównego”.';
+      if (label) label.textContent = 'Zainstaluj na telefonie (działa offline)';
+      hint.textContent = 'Po instalacji gra działa bez internetu i otwiera się na pełnym ekranie.';
+      return;
+    }
+
+    btn.classList.add('hidden');
+
+    if (iOS) {
+      hint.textContent = 'Aby grać offline: dotknij dolnej krawędzi ekranu, wybierz Udostępnij, '
+        + 'przewiń listę w dół i wybierz „Do ekranu głównego”. Działa tylko w Safari.';
+    } else if (android) {
+      hint.textContent = 'Instalacja niedostępna — Chrome uznaje, że gra jest już zainstalowana. '
+        + 'Odinstaluj ją w Ustawieniach Androida → Aplikacje → Sky Routes, potem wróć tutaj. '
+        + 'Jeśli jej tam nie ma, spróbuj menu przeglądarki (⋮) → „Zainstaluj aplikację”.';
     } else {
-      btn.classList.add('hidden');
-      hint.classList.add('hidden');
+      hint.textContent = 'Aby grać offline, otwórz ten adres na telefonie i dodaj grę do ekranu głównego.';
     }
   }
 
@@ -477,15 +493,15 @@ pwa.installPromptUi();  // dyskretny baner „Dodaj do ekranu głównego"
     const ok = await pwa.promptInstall();
     if (!ok) {
       hint.classList.remove('hidden');
-      hint.textContent = 'Przeglądarka odmówiła. Spróbuj z menu (⋮) → „Zainstaluj aplikację”.';
+      hint.textContent = 'Przeglądarka odmówiła instalacji. Spróbuj z menu (⋮) → „Zainstaluj aplikację”.';
     }
     odswiez();
   });
 
-  pwa.onUpdateAvailable(odswiez); // odświeża się też, gdy zmieni się stan instalacji
   window.addEventListener('appinstalled', odswiez);
   odswiez();
-  setTimeout(odswiez, 1500);      // `beforeinstallprompt` bywa opóźnione
+  setTimeout(odswiez, 1200);  // `beforeinstallprompt` bywa opóźnione
+  setTimeout(odswiez, 4000);
 })();
 
 // Nowa wersja gry czeka — podmieniamy ją dopiero poza lotem, żeby
