@@ -229,10 +229,13 @@ const STYLE_ID = 'inst-style';
 
 const CSS = `
 .inst-wrap{
-  position:fixed; left:50%; top:66%;
+  position:fixed; left:50%; top:60%;
   z-index:11; pointer-events:none;
   display:flex; align-items:center; justify-content:center;
-  gap:216px;
+  /* Szczelina między przyrządami = korytarz dla wskaźnika ILS z approach.js
+     (ten ma 140 px szerokości, na niskich oknach skalowany do ~115 px).
+     Skala kontenera zmniejsza także tę szczelinę, więc proporcja zostaje. */
+  gap:280px;
   transform:translate(-50%,-50%) scale(1);
   transform-origin:50% 50%;
   font-family:${MONO};
@@ -251,7 +254,10 @@ const CSS = `
   text-align:center;
 }
 .inst-panel canvas{ display:block; margin:0 auto; }
-.inst-hsi{ width:190px; }
+/* Oba panele MUSZĄ mieć tę samą szerokość: kontener jest wyśrodkowany,
+   więc przy różnych szerokościach szczelina przestałaby leżeć na osi
+   ekranu i jeden z przyrządów wchodziłby na wskaźnik ILS. */
+.inst-adi, .inst-hsi{ width:190px; }
 
 .inst-title{
   font-size:7.5px; letter-spacing:2px; opacity:.5;
@@ -280,9 +286,10 @@ const CSS = `
 .inst-wind.inst-warn{ color:${C_ACCENT2}; opacity:.95; }
 .inst-off{ display:none; }
 
-/* niskie okno (telefon w poziomie) — przyrządy wyżej, bliżej środka */
-@media (max-height:520px){ .inst-wrap{ top:62%; } }
-@media (max-height:380px){ .inst-wrap{ top:60%; } }
+/* Niskie okno (telefon w poziomie): przyrządy wędrują wyżej, żeby zmieścić
+   się nad komunikatem (#message, bottom 18%) i nad przyciskami dotykowymi. */
+@media (max-height:560px){ .inst-wrap{ top:55%; } }
+@media (max-height:440px){ .inst-wrap{ top:48%; } }
 `;
 
 let styleEl = null;
@@ -517,14 +524,17 @@ export function createInstruments(opts) {
   }
 
   /**
-   * Automatyczna skala: na monitorze 1:1, na telefonie w poziomie ~0,55.
+   * Automatyczna skala: na monitorze 1:1, na telefonie w poziomie ~0,44.
    * Przyrządy mają się ZMNIEJSZYĆ, a nie nachodzić na resztę HUD-a.
+   * Dzielniki (1200 × 880) i dolny próg 0,44 są dobrane tak, by na każdej
+   * typowej rozdzielczości zostawał margines wobec wskaźnika ILS, minimapy,
+   * komunikatów i sterowania dotykowego — patrz docs/integracja-instruments.md.
    */
   function autoScale() {
     if (manualScale || typeof window === 'undefined') return;
     const w = window.innerWidth || 1280;
     const h = window.innerHeight || 800;
-    applyScale(clamp(Math.min(w / 1200, h / 860), 0.52, 1));
+    applyScale(clamp(Math.min(w / 1200, h / 880), 0.44, 1));
   }
 
   function applyScale(s) {
