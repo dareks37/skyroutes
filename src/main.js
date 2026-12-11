@@ -19,6 +19,12 @@ import { createInput } from './input.js';
 import { createCameraRig } from './cameraRig.js';
 import { createHUD } from './hud.js';
 import { createUI } from './ui.js';
+import { createAudio } from './audio.js';
+import { createApproach } from './approach.js';
+import { createWeather, WEATHER_PRESET_LIST } from './weather.js';
+import { createVfx } from './vfx.js';
+import { createInstruments } from './instruments.js';
+import { createPwa } from './pwa.js';
 
 /* ================================================================== */
 /*  Stałe                                                             */
@@ -99,6 +105,137 @@ function formatTime(seconds) {
   return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 }
 
+/**
+ * Bezpieczne utworzenie modułu opcjonalnego.
+ *
+ * Wymóg: jedna wadliwa fabryka nie może zabić całej gry. Gdy `factory()` rzuci
+ * wyjątek, zwracamy atrapę o tym samym kształcie API — reszta kodu woła ją
+ * dalej bez żadnych `if`-ów, a gracz traci tylko ten jeden moduł.
+ *
+ * @param {string} label  nazwa modułu (do komunikatu w konsoli)
+ * @param {() => object} factory
+ * @param {object} stub   atrapa z metodami nic-nie-robiącymi
+ */
+function createSafe(label, factory, stub) {
+  try {
+    const m = factory();
+    if (m) return m;
+    console.warn(`[main] Moduł ${label} nie zwrócił obiektu — gra działa bez niego.`);
+  } catch (err) {
+    console.warn(`[main] Moduł ${label} nie wystartował — gra działa bez niego.`, err);
+  }
+  return stub;
+}
+
+/** Atrapa modułu dźwięku — zgodna z API createAudio(). */
+const AUDIO_STUB = {
+  unlock: () => Promise.resolve(false),
+  setAircraft() {},
+  update() {},
+  touchdown() {},
+  event() {},
+  setEnabled() {},
+  setVolume() {},
+  setVoiceCallouts() {},
+  suspend() {},
+  resume() {},
+  dispose() {},
+  resetFlight() {},
+  enabled: false,
+  volume: 0,
+  voiceCallouts: false,
+  available: false,
+};
+
+/** Atrapa asystenta podejścia — `update()` musi zwracać obiekt stanu. */
+const APPROACH_STUB_STATE = { active: false };
+const APPROACH_STUB = {
+  setTarget() {},
+  update: () => APPROACH_STUB_STATE,
+  setVisible() {},
+  setGatesVisible() {},
+  clear() {},
+  dispose() {},
+  state: APPROACH_STUB_STATE,
+  threshold: null,
+};
+
+/** Atrapa pogody — zero wiatru, pełna widzialność, dzień. */
+const WEATHER_STUB_WIND = { x: 0, z: 0, speed: 0 };
+const WEATHER_STUB_CROSS = { headwind: 0, crosswind: 0 };
+const WEATHER_STUB = {
+  setPreset: () => 'dzien',
+  setWind() {},
+  randomWind() {},
+  getWindAt: () => WEATHER_STUB_WIND,
+  getCrosswindFor: () => WEATHER_STUB_CROSS,
+  update() {},
+  describe: () => '',
+  dispose() {},
+  presets: [],
+  preset: 'dzien',
+  presetLabel: '',
+  visibility: Infinity,
+  nightFactor: 0,
+  windDirectionDeg: 0,
+  windSpeedMs: 0,
+  windGusts: 0,
+};
+
+/** Atrapa efektów wizualnych. */
+const VFX_STUB = {
+  setAircraft() {},
+  update() {},
+  touchdown() {},
+  setNight() {},
+  setQuality() {},
+  reset() {},
+  dispose() {},
+};
+
+/** Atrapa przyrządów pokładowych. */
+const INSTRUMENTS_STUB = {
+  setTarget: () => NaN,
+  update() {},
+  setVisible() {},
+  setScale() {},
+  dispose() {},
+  state: null,
+};
+
+/** Atrapa warstwy PWA — każda metoda milczy i zwraca `false`. */
+const PWA_STUB = {
+  register: () => Promise.resolve(false),
+  checkForUpdate: () => Promise.resolve(false),
+  onUpdateAvailable: () => () => {},
+  applyUpdate: () => false,
+  promptInstall: () => Promise.resolve(false),
+  onInstallAvailable: () => () => {},
+  enterFullscreen: () => Promise.resolve(false),
+  lockLandscape: () => Promise.resolve(false),
+  exitFullscreen: () => false,
+  keepAwake: () => Promise.resolve(false),
+  vibrate: () => false,
+  haptics: { touchdown() {}, warning() {}, click() {} },
+  installPromptUi: () => ({ destroy() {}, odswiez() {} }),
+  updateReady: false,
+  canInstall: false,
+  isStandalone: false,
+  isIOS: false,
+  isFullscreen: false,
+  isAwake: false,
+};
+
+/** Stabilny seed liczbowy z tekstu — ten sam lot zawsze dostaje ten sam wiatr. */
+function hashSeed(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
 /** Zwalnia geometrie, materiały i tekstury poddrzewa. */
 function disposeObject(root) {
   const geometries = new Set();
@@ -135,12 +272,44 @@ const renderer = new THREE.WebGLRenderer({
   canvas,
   antialias: !isTouchDevice, // na telefonach wygładzanie kosztuje zbyt dużo
   powerPreference: 'high-performance',
+  /* ŚWIADOMIE WYŁĄCZONE — patrz docs/wpiecie-modulow.md, sekcja „migotanie wody".
+   *
+   * `logarithmicDepthBuffer: true` zlikwidowałoby migotanie wody całkowicie
+   * (0,013 m rozdzielczości na 20 km zamiast metrów), ale w scenie są materiały
+   * z WŁASNYMI shaderami, które nie zawierają fragmentów `logdepthbuf_*`:
+   *   - `vfxParticles` w vfx.js — ShaderMaterial z `depthTest: true`. Przy
+   *     włączonym logarytmicznym buforze reszta sceny pisze `gl_FragDepth`
+   *     w skali logarytmicznej, a ten shader zostaje przy zwykłym gl_FragCoord.z.
+   *     Skutek: dym spod opon i kurz przy kołowaniu przegrywają test głębokości
+   *     z terenem i ZNIKAJĄ.
+   *   - `skyDome` w world.js — też własny ShaderMaterial, ale ma
+   *     `depthTest: false` i `depthWrite: false`, więc akurat jemu nic nie grozi.
+   * Materiały pogody i efektów oparte na klasach three (Points, Sprite,
+   * LineSegments, Mesh) dostają fragmenty logdepth automatycznie — problem
+   * dotyczy wyłącznie tego jednego shadera w vfx.js, którego nie wolno mi ruszać.
+   * Zamiast tego podniesiona jest płaszczyzna bliska (patrz niżej).
+   */
+  logarithmicDepthBuffer: false,
 });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(60, 1, 1, 70000);
+
+/* Płaszczyzna bliska 6 m (dawniej 1 m) — naprawa migotania tafli wody.
+ *
+ * Rozdzielczość 24-bitowego bufora głębokości rośnie liniowo z `near`:
+ * na 20 km było 23,8 m, teraz jest 3,97 m; na 10 km 5,96 m -> 0,99 m.
+ * Brzeg i tafla (SEA_LEVEL = 0) przestają wpadać w tę samą szufladkę.
+ *
+ * Dlaczego akurat 6 m — ograniczeniem jest tryb KOKPIT (cameraRig.js stawia
+ * kamerę na skórze kadłuba, w nosie). Zmierzone promieniami przez całe pole
+ * widzenia (FOV 70°, 16:9): ziemia wchodzi w kadr dopiero na 6,20 m (B737,
+ * zniżanie -12°) i 6,65 m (-8°); bezpieczny sufit to 7 m. Geometria samolotu
+ * obcięta w kokpicie rośnie z 19,15 % kadru (near = 1) do 19,18 % (near = 6) —
+ * czyli praktycznie o nic, bo kamera i tak siedzi na poszyciu nosa.
+ */
+const camera = new THREE.PerspectiveCamera(60, 1, 6, 70000);
 
 function resize() {
   const w = window.innerWidth;
@@ -160,6 +329,16 @@ resize();
 
 const world = createWorld(scene);
 
+/* Pogoda jest NAKŁADKĄ na gotowy świat — `createWeather` przeszukuje scenę
+   jeden raz, w momencie utworzenia, więc MUSI stać po `createWorld`. */
+const weather = createSafe('weather.js', () => createWeather(scene, world), WEATHER_STUB);
+
+/* Efekty wizualne i asystent podejścia też dokładają obiekty do sceny. */
+const vfx = createSafe('vfx.js', () => createVfx(scene), VFX_STUB);
+vfx.setQuality(isTouchDevice ? 'low' : 'high'); // na telefonie najdroższe efekty odpadają
+
+const approach = createSafe('approach.js', () => createApproach(scene), APPROACH_STUB);
+
 /* ================================================================== */
 /*  2. MODUŁY GRY                                                     */
 /* ================================================================== */
@@ -167,6 +346,27 @@ const world = createWorld(scene);
 const input = createInput();
 const rig = createCameraRig(camera);
 const hud = createHUD();
+
+/* Dźwięk. Obiekt powstaje od razu, ale AudioContext dopiero przy unlock() —
+   a ten wolno wywołać wyłącznie po geście gracza (przycisk „ROZPOCZNIJ LOT"). */
+const audio = createSafe('audio.js', createAudio, AUDIO_STUB);
+
+/* Przyrządy pokładowe (sztuczny horyzont + HSI) — własny kontener w DOM. */
+const inst = createSafe('instruments.js', () => createInstruments(), INSTRUMENTS_STUB);
+
+/* Warstwa PWA: service worker, pełny ekran, blokada wygaszania, wibracje. */
+const pwa = createSafe('pwa.js', createPwa, PWA_STUB);
+pwa.register();         // w trybie dev pomijane automatycznie
+pwa.installPromptUi();  // dyskretny baner „Dodaj do ekranu głównego"
+
+// Nowa wersja gry czeka — podmieniamy ją dopiero poza lotem, żeby
+// przeładowanie strony nie urwało podejścia do lądowania.
+let aktualizacjaCzeka = false;
+pwa.onUpdateAvailable(() => {
+  aktualizacjaCzeka = true;
+  if (gameState === 'menu') pwa.applyUpdate();
+  else hud.message('NOWA WERSJA GRY — zadziała po powrocie do menu', 'info', 3500);
+});
 
 const ui = createUI({
   onStart: startFlight,
@@ -201,6 +401,18 @@ let pendingLanding = null; // ocena przyziemienia w trakcie dobiegu
 let gearPos = 1;          // 0 = schowane, 1 = wysunięte (stan animacji)
 let gearTarget = 1;
 
+let prevBrakes = false;   // wykrycie momentu zaciągnięcia hamulców (klik w audio)
+
+/* --- asystent podejścia --- */
+let approachVisible = true;   // wskaźnik ILS na ekranie (klawisz I)
+let approachGates = false;    // bramki 3D ścieżki schodzenia (klawisz B)
+
+/** Statystyki podejścia — zasilają ocenę lądowania. */
+const approachStats = { samples: 0, stable: 0, maxVert: 0, maxLat: 0, lastGlide: NaN };
+
+/** Wybrany w menu preset pogody; zapamiętywany między lotami. */
+let weatherId = 'dzien';
+
 let menuAngle = 0.6;
 let menuAirport = AIRPORTS[0];
 
@@ -233,6 +445,27 @@ const hudData = {
   planeX: 0,
   planeZ: 0,
   airports: AIRPORTS,
+  /* --- pogoda i wiatr (z weather.js) --- */
+  windDirDeg: 0,      // skąd wieje [°]
+  windKts: 0,         // prędkość wiatru na wysokości samolotu [kt]
+  headwindKts: 0,     // > 0 czołowy, < 0 tylny
+  crosswindKts: 0,    // > 0 znosi w prawo, < 0 w lewo
+  visibilityM: 0,
+  weatherLabel: '',
+  nightFactor: 0,
+};
+
+/**
+ * Pakiet danych dla instruments.js — jeden obiekt tworzony raz,
+ * żeby pętla klatek nie produkowała śmieci dla odśmiecacza.
+ */
+const instInfo = {
+  destName: '',
+  distanceM: NaN,
+  bearingDeg: NaN,
+  windDirDeg: NaN,
+  windSpeedMs: NaN,
+  approachState: null,
 };
 
 /* ================================================================== */
@@ -241,6 +474,10 @@ const hudData = {
 
 function clearAircraft() {
   if (!model) return;
+  // MUSI iść przed disposeObject: vfx.js trzyma referencję do modelu i przenosi
+  // jego dzieci do własnej podgrupy `vfxBuffet`. setAircraft(null) oddaje je
+  // z powrotem i zwalnia wskaźnik na geometrię, którą zaraz usuwamy.
+  vfx.setAircraft(null, null);
   scene.remove(model.group);
   disposeObject(model.group);
   model = null;
@@ -258,6 +495,7 @@ function showMenuScreen(preset) {
   clearAircraft();
   rig.setTarget(null, null);
   world.setDestination(null);
+  approach.clear();
 
   input.setEnabled(false);
   input.showTouchUI(false);
@@ -265,6 +503,18 @@ function showMenuScreen(preset) {
 
   hud.show(false);
   hud.setTimewarp(1);
+  audio.resetFlight();
+
+  inst.setVisible(false);
+  inst.setTarget(null);
+
+  pwa.keepAwake(false);                     // bateria może odetchnąć
+  if (aktualizacjaCzeka) pwa.applyUpdate(); // bezpieczny moment na podmianę wersji
+
+  // Menu zawsze pokazuje świat w wybranym presecie — gracz widzi, co wybrał.
+  if (preset && preset.weatherId) weatherId = preset.weatherId;
+  weather.setPreset(weatherId);
+  renderWeatherPicker();
 
   menuAirport = getAirport(preset && preset.fromId) || AIRPORTS[0];
   menuAngle = 0.6;
@@ -273,7 +523,16 @@ function showMenuScreen(preset) {
 }
 
 function backToMenu() {
-  showMenuScreen(config ? { aircraftId: config.aircraftId, fromId: config.fromId, toId: config.toId } : null);
+  showMenuScreen(
+    config
+      ? {
+          aircraftId: config.aircraftId,
+          fromId: config.fromId,
+          toId: config.toId,
+          weatherId: config.weatherId,
+        }
+      : null
+  );
 }
 
 /** Rozpoczęcie lotu — wywoływane przez przycisk w menu oraz przy powtórce. */
@@ -283,14 +542,28 @@ function startFlight(selection) {
   const to = getAirport(selection.toId);
   if (!aircraftSpec || !from || !to) return;
 
-  config = { aircraftId: aircraftSpec.id, fromId: from.id, toId: to.id };
+  weatherId = selection.weatherId || weatherId;
+  config = { aircraftId: aircraftSpec.id, fromId: from.id, toId: to.id, weatherId };
   spec = aircraftSpec;
   toAirport = to;
+
+  /* --- dźwięk: odblokowanie kontekstu po geście gracza ---
+     startFlight() jest wołane wprost z obsługi kliknięcia „ROZPOCZNIJ LOT"
+     (ui.js), więc jest to poprawny gest w rozumieniu polityki autoplay.
+     Celowo bez await — nie blokujemy startu lotu. */
+  audio.unlock();
+  audio.setAircraft(aircraftSpec);
+  audio.resetFlight();
 
   /* --- model 3D --- */
   clearAircraft();
   model = buildAircraftModel(spec);
   scene.add(model.group);
+  // Uwaga: setAircraft() przenosi dzieci grupy do podgrupy `vfxBuffet`.
+  // model.gearGroup i model.beacon to wciąż te same obiekty — zmienia się
+  // tylko ich rodzic, więc animacja podwozia i błysk beacona działają dalej.
+  vfx.setAircraft(model.group, spec);
+  vfx.reset();
 
   /* --- model lotu na progu oddalonym od kierunku startu --- */
   // terrainHeightMesh = wysokość powierzchni, którą gracz naprawdę widzi.
@@ -331,6 +604,7 @@ function startFlight(selection) {
   landingDone = false;
   pendingLanding = null;
   phase = 'POSTÓJ';
+  prevBrakes = false;
   hints.clear();
   hintTimes.clear();
 
@@ -361,6 +635,7 @@ function pauseGame() {
   gameState = 'paused';
   input.setEnabled(false);
   ui.showPause(true);
+  audio.suspend(); // dłuższa pauza nie musi zużywać baterii
 }
 
 function resumeGame() {
@@ -368,6 +643,7 @@ function resumeGame() {
   gameState = 'flying';
   ui.showPause(false);
   input.setEnabled(true);
+  audio.resume();
 }
 
 /* ================================================================== */
@@ -382,12 +658,14 @@ function toggleGear() {
   }
   flight.gearDown = !flight.gearDown;
   gearTarget = flight.gearDown ? 1 : 0;
+  audio.event(flight.gearDown ? 'gear-down' : 'gear-up');
   hud.message(flight.gearDown ? 'PODWOZIE WYSUWANE' : 'PODWOZIE CHOWANE', 'info', 1800);
 }
 
 function cycleFlaps() {
   if (!flight) return;
   flight.flaps = (flight.flaps + 1) % 3;
+  audio.event('flaps');
   hud.message(`KLAPY ${flight.flaps}`, 'info', 1500);
 }
 
@@ -411,6 +689,46 @@ function timewarpAllowed() {
   if (flight.altitudeAGL < TIMEWARP_MIN_AGL) return false;
   return distanceToAirport(toAirport, flight.position.x, flight.position.z) >= TIMEWARP_MIN_DIST;
 }
+
+/* ---------------- wyciszenie dźwięku (przycisk + klawisz M) ---------------- */
+
+const muteBtn = document.getElementById('muteBtn');
+const muteIcon = document.getElementById('muteIcon');
+
+function refreshAudioUI() {
+  const on = audio.enabled && audio.available !== false;
+  if (muteBtn) {
+    muteBtn.setAttribute('aria-pressed', String(!audio.enabled));
+    muteBtn.style.opacity = audio.enabled ? '1' : '0.45';
+  }
+  if (muteIcon) muteIcon.textContent = on ? '🔊' : '🔇';
+}
+
+function toggleMute() {
+  audio.setEnabled(!audio.enabled);
+  refreshAudioUI();
+  if (gameState === 'flying') {
+    hud.message(audio.enabled ? 'DŹWIĘK WŁĄCZONY' : 'DŹWIĘK WYCISZONY', 'info', 1400);
+  }
+}
+
+if (muteBtn) {
+  muteBtn.addEventListener('click', () => {
+    // kliknięcie przycisku to gest gracza — dobry moment, by odblokować kontekst
+    audio.unlock();
+    toggleMute();
+  });
+}
+
+// input.js nie zna klawisza M (nieznane kody tylko odkłada do zbioru `keys`),
+// więc nasłuch własny — bez ryzyka kolizji.
+window.addEventListener('keydown', (e) => {
+  if (e.repeat || e.code !== 'KeyM') return;
+  if (e.target instanceof HTMLElement && e.target.closest('input, textarea')) return;
+  toggleMute();
+});
+
+refreshAudioUI();
 
 function handleActions() {
   const a = input.consumeActions();
@@ -549,6 +867,7 @@ function computePhase(distToDest) {
 
 function finishWithCrash(reason, extraRows = []) {
   if (flight) flight.crashed = true;
+  audio.event('crash');
   gameState = 'result';
   pendingLanding = null;
   timewarp = 1;
@@ -590,6 +909,10 @@ function handleTouchdown() {
 
   // wstrząs kamery proporcjonalny do twardości przyziemienia
   rig.shake(clamp(vs / Math.max(1, perf.maxLandingVs), 0.15, 3) * 1.4);
+
+  // ta sama skala twardości zasila dźwięk przyziemienia (0 = muśnięcie, 1 = granica podwozia)
+  const hardness = clamp(vs / Math.max(1, perf.maxLandingVs), 0, 1);
+  audio.touchdown(hardness);
 
   const px = td.position.x;
   const pz = td.position.z;
@@ -862,6 +1185,19 @@ function frame(now) {
   if (gameState === 'menu' || !flight) updateMenuCamera(dtReal);
   else rig.update(dtReal, flight);
 
+  /* --- dźwięk: PO rig.update, bo czytamy rig.modeId (kokpit = inny miks) ---
+     karmimy dtReal, nie dtSim — dźwięk płynie w czasie rzeczywistym,
+     a przyspieszenie czasu przekazujemy osobnym polem `timewarp`. */
+  audio.update(dtReal, gameState === 'menu' ? null : flight, {
+    paused: gameState !== 'flying',
+    timewarp,
+    cameraMode: rig.modeId,
+    distToRunwayThreshold:
+      toAirport && flight
+        ? Math.hypot(toAirport.x - flight.position.x, toAirport.z - flight.position.z)
+        : Infinity,
+  });
+
   /* --- świat: w pauzie stoi, poza lotem płynie zwykłym tempem --- */
   const dtWorld = gameState === 'flying' ? dtSim : gameState === 'paused' ? 0 : dtReal;
   elapsedSim += dtWorld;
@@ -890,6 +1226,10 @@ function frame(now) {
         hud.setTimewarp(1);
         hud.message('CZAS WRACA DO NORMALNEGO TEMPA', 'info', 2000);
       }
+
+      // zbocze hamulców — krótki klik siłownika (warstwa ciągła gra niezależnie)
+      if (flight.brakes && !prevBrakes) audio.event('brake-on');
+      prevBrakes = flight.brakes;
 
       updateHints(distToDest);
     }
@@ -946,4 +1286,5 @@ window.skyRoutes = {
     return gameState;
   },
   setThrottle: (v) => input.setThrottle(v),
+  audio,
 };

@@ -48,6 +48,33 @@ const SKY_HORIZON = 0xbcd6ea; // jasna mgiełka przy horyzoncie
  */
 const FOG_DENSITY = 0.000034;
 
+/* --- woda ---------------------------------------------------------- */
+/**
+ * Bok tafli. Musi przykryć cały pierścień horyzontu (SKIRT_RINGS sięga
+ * 3 * half = 135 km od środka), inaczej za krawędzią lądu zrobiłaby się dziura.
+ */
+const WATER_SIZE = WORLD_SIZE * 3.2; // 288 km
+/** Górny zakres mapy głębin [m]. Głębiej niż tyle i tak nie widać różnicy. */
+const WATER_DEPTH_MAX = 24;
+/** Dystans [m], na którym gasną drobne fale (anty-migotanie) i martwa fala. */
+const WATER_DETAIL_FADE = 3200;
+const WATER_SWELL_FADE = 26000;
+/** Docelowe barwy domieszek (alokowane raz — w pętli tylko lerp). */
+const SHALLOW_TINT = new THREE.Color(0x7fd6cf);
+const FOAM_TINT = new THREE.Color(0xf4fbfd);
+
+/**
+ * Pierścień horyzontu — kolejne obręcze wyprowadzone poza mapę.
+ * scale: mnożnik odległości od środka, k/add: wysokość = h_brzegu * k + add.
+ */
+const SKIRT_RINGS = [
+  { scale: 1.0, k: 1.0, add: 0 },
+  { scale: 1.08, k: 0.88, add: -4 },
+  { scale: 1.35, k: 0.4, add: -14 },
+  { scale: 2.0, k: 0.05, add: -32 },
+  { scale: 3.0, k: 0.0, add: -60 },
+];
+
 const CLOUD_COUNT = 260; // ~1 chmura na 31 km² — da się między nie wlecieć i nad nie wyjść
 const CLOUD_MIN_Y = 900;
 const CLOUD_MAX_Y = 3800;
@@ -310,33 +337,33 @@ function makeTerrainDetailTexture() {
   return { tex, mean: sum / values.length };
 }
 
-/** Subtelna „kratka fal" dla wody — animujemy jej offset. */
-function makeWaterTexture() {
-  const S = 256;
-  const cv = newCanvas(S, S);
-  const g = cv.getContext('2d');
-  g.fillStyle = '#dceaf6';
-  g.fillRect(0, 0, S, S);
-
-  const rng = makeRng(0x51ea);
-  for (let i = 0; i < 260; i++) {
-    const x = rng() * S;
-    const y = rng() * S;
-    const w = 8 + rng() * 26;
-    const h = 1.5 + rng() * 3;
-    g.globalAlpha = 0.10 + rng() * 0.18;
-    g.fillStyle = rng() > 0.5 ? '#ffffff' : '#9fc3dd';
-    g.beginPath();
-    g.ellipse(x, y, w, h, rng() * Math.PI, 0, Math.PI * 2);
-    g.fill();
+/**
+ * MAPA GŁĘBIN — jeden kanał (R8), siatka 321x321, czyli dokładnie wierzchołki
+ * terenu. Zapisujemy znormalizowaną głębokość `clamp(-h, 0, WATER_DEPTH_MAX)`.
+ *
+ * Po co: shader wody nie ma jak zapytać o wysokość terenu, a bez tego nie da
+ * się zrobić ani płycizn, ani — co ważniejsze — WYGASZENIA TAFLI NA BRZEGU.
+ * To wygaszenie jest sednem naprawy migotania: tam, gdzie woda i teren są
+ * nierozróżnialne dla bufora głębokości, woda ma po prostu zerową alfę,
+ * więc nie ma czego migotać (szczegóły w docs/poprawa-grafiki.md).
+ *
+ * Koszt: 103 kB tekstury i zero dodatkowych wywołań terrainHeight() —
+ * korzystamy z tablicy policzonej już przez buildTerrain().
+ */
+function makeSeaDepthTexture(heights, n) {
+  const data = new Uint8Array(n * n);
+  for (let i = 0; i < data.length; i++) {
+    const d = -heights[i];
+    data[i] = d <= 0 ? 0 : d >= WATER_DEPTH_MAX ? 255 : Math.round((d / WATER_DEPTH_MAX) * 255);
   }
-  g.globalAlpha = 1;
-
-  const tex = new THREE.CanvasTexture(cv);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(90, 90);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  const tex = new THREE.DataTexture(data, n, n, THREE.RedFormat, THREE.UnsignedByteType);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+  tex.unpackAlignment = 1; // 321 nie dzieli się przez 4 — bez tego wiersze by się przesunęły
+  tex.needsUpdate = true;
   return tex;
 }
 
@@ -471,6 +498,8 @@ function buildSky() {
       }
     `,
     fragmentShader: /* glsl */ `
+      #include <common>
+      #include <dithering_pars_fragment>
       uniform vec3 topColor;
       uniform vec3 horizonColor;
       uniform float exponent;
@@ -478,15 +507,23 @@ function buildSky() {
       void main() {
         float h = clamp(vDir.y, 0.0, 1.0);
         vec3 col = mix(horizonColor, topColor, pow(h, exponent));
+        // delikatne przyciemnienie tuż pod linią horyzontu — bez tego dolna
+        // półkula kopuły jest idealnie jednolita i „podkleja się" pod teren
+        col *= 1.0 - 0.10 * (1.0 - smoothstep(-0.22, 0.0, vDir.y));
         gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
+        #include <dithering_fragment>
       }
     `,
     side: THREE.BackSide,
     depthWrite: false,
     depthTest: false,
     fog: false,
+    // gradient nieba to najgładsza powierzchnia w kadrze — na 8-bitowym wyjściu
+    // widać na nim obręcze pasm (banding). Rozproszenie błędu kosztuje jedną
+    // instrukcję na piksel i usuwa je całkowicie.
+    dithering: true,
   });
 
   const mesh = new THREE.Mesh(new THREE.SphereGeometry(SKY_RADIUS, 24, 16), material);
@@ -565,26 +602,265 @@ function buildTerrain() {
 
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = 'terrain';
-  return mesh;
+  // `heights` wędruje dalej do mapy głębin wody i do pierścienia horyzontu —
+  // obie rzeczy MUSZĄ opierać się na dokładnie tych samych liczbach co siatka,
+  // inaczej linia brzegowa i szew na krawędzi mapy by się rozjechały.
+  return { mesh, heights, n };
 }
 
 /* ------------------------------------------------------------------ */
 /*  3. WODA                                                            */
 /* ------------------------------------------------------------------ */
 
-function buildWater() {
-  const tex = makeWaterTexture();
-  const mat = new THREE.MeshLambertMaterial({
-    color: 0x2f6f9e,
-    map: tex,
+/**
+ * WODA.
+ *
+ * Materiał to STANDARDOWY MeshPhongMaterial z dostrzyknięciem kodu przez
+ * onBeforeCompile — świadoma decyzja zgodnościowa. weather.js co klatkę robi
+ * `water.material.color.copy(...)`, a world.js ustawia `material.opacity`;
+ * własny ShaderMaterial wymagałby podrabiania obu tych pól akcesorami.
+ * Phong daje przy okazji odbicie zwierciadlane (Lambert go nie ma), czyli
+ * błysk słońca na falach — za darmo, bo światło kierunkowe już jest.
+ *
+ * Co robi shader (wszystko per-piksel, geometria to nadal DWA trójkąty):
+ *   1. fale — suma 5 fal kierunkowych z poprawną dyspersją w = sqrt(g*k);
+ *      liczymy tylko GRADIENT, bo do normalnej nic więcej nie trzeba,
+ *   2. wygaszanie detalu z odległością — bez niego drobne fale zamieniłyby się
+ *      w dali w migotanie podpikselowe, czyli dokładnie w to, co naprawiamy,
+ *   3. Fresnel — pionowo woda ciemna, pod kątem lustrzana (miesza się z barwą
+ *      mgły, czyli automatycznie z aktualną pogodą),
+ *   4. płycizny i piana z mapy głębin + WYGASZENIE ALFY NA BRZEGU.
+ */
+function buildWater(seaDepthTex, n, lowQuality) {
+  const uniforms = {
+    uTime: { value: 0 },
+    uSeaDepth: { value: seaDepthTex },
+    uSeaUv: { value: new THREE.Vector2(TERRAIN_SEGMENTS / (WORLD_SIZE * n), (TERRAIN_SEGMENTS * 0.5 + 0.5) / n) },
+    uDepthMax: { value: WATER_DEPTH_MAX },
+    uSky: { value: new THREE.Color(SKY_HORIZON) },
+    uShallow: { value: new THREE.Color(0x4fa3b8) },
+    uFoam: { value: new THREE.Color(0xeaf4f7) },
+    uWaveFade: { value: new THREE.Vector2(WATER_DETAIL_FADE, WATER_SWELL_FADE) },
+  };
+
+  const mat = new THREE.MeshPhongMaterial({
+    color: 0x2f6f9e, // kontrakt weather.js — nazwa i typ pola bez zmian
+    specular: 0x8fa8bb,
+    shininess: 90,
     transparent: true,
     opacity: 0.85,
     depthWrite: false,
+    dithering: true,
+    // Zabezpieczenie na wypadek bufora o gorszej precyzji, niż zakładamy:
+    // przesuwa taflę o 16 najmłodszych bitów bufora w stronę kamery, czyli
+    // dokładnie o szerokość pasma nierozróżnialności na danym dystansie.
+    // Skutek uboczny (woda „wchodzi" o ułamek metra na plażę) jest niewidoczny,
+    // bo tam alfa i tak jest wygaszona do zera.
+    polygonOffset: true,
+    polygonOffsetFactor: 0,
+    polygonOffsetUnits: -16,
   });
-  const mesh = new THREE.Mesh(groundPlane(WORLD_SIZE * 1.6, WORLD_SIZE * 1.6), mat);
+
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms);
+
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWorldPos;')
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\nvWorldPos = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;'
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec3 vWorldPos;
+        uniform float uTime;
+        uniform sampler2D uSeaDepth;
+        uniform vec2 uSeaUv;
+        uniform float uDepthMax;
+        uniform vec3 uSky;
+        uniform vec3 uShallow;
+        uniform vec3 uFoam;
+        uniform vec2 uWaveFade;
+
+        // Jedna fala kierunkowa. Zwraca wkład do gradientu wysokości,
+        // czyli d(h)/d(x,z) = A * k * kier * cos(faza). Amplitudy nie
+        // przesuwają wierzchołków — interesuje nas wyłącznie normalna.
+        vec2 waveGrad( vec2 p, vec2 dir, float len, float steep, float t ) {
+          float k = 6.2831853 / len;
+          float w = sqrt( 9.81 * k );           // dyspersja fal grawitacyjnych
+          return dir * ( steep * cos( dot( p, dir * k ) + w * t ) );
+        }
+      `
+      )
+      .replace(
+        '#include <specularmap_fragment>',
+        /* glsl */ `
+        #include <specularmap_fragment>
+
+        vec2 wp = vWorldPos.xz;
+        float camDist = length( vWorldPos - cameraPosition );
+
+        // Wygaszanie detalu: drobna fala znika pierwsza (inaczej aliasuje),
+        // martwa fala trzyma się aż do granicy widzialności, żeby tafla
+        // w dali nie była idealnie gładką blachą.
+        float detailFade = 1.0 - smoothstep( uWaveFade.x * 0.25, uWaveFade.x, camDist );
+        float swellFade  = 1.0 - smoothstep( uWaveFade.y * 0.3, uWaveFade.y, camDist );
+
+        vec2 grad = vec2( 0.0 );
+        grad += waveGrad( wp, vec2(  0.924,  0.383 ), 230.0, 0.045, uTime ) * swellFade;
+        grad += waveGrad( wp, vec2( -0.423,  0.906 ),  97.0, 0.036, uTime ) * swellFade;
+        grad += waveGrad( wp, vec2(  0.743, -0.669 ),  41.0, 0.030, uTime ) * detailFade;
+        #ifndef WATER_LOW
+          grad += waveGrad( wp, vec2( -0.866, -0.500 ),  19.0, 0.024, uTime ) * detailFade;
+          grad += waveGrad( wp, vec2(  0.259,  0.966 ),   8.5, 0.016, uTime ) * detailFade;
+        #endif
+
+        vec3 waterNormal = normalize( vec3( -grad.x, 1.0, -grad.y ) );
+
+        // Mapa głębin. Poza obrysem mapy przyjmujemy „głęboko" — tam zaczyna
+        // się pierścień horyzontu, który i tak schodzi pod poziom morza.
+        vec2 sg = wp * uSeaUv.x + uSeaUv.y;
+        float inside = min( min( sg.x, sg.y ), min( 1.0 - sg.x, 1.0 - sg.y ) );
+        float seaDepth = texture2D( uSeaDepth, clamp( sg, 0.0, 1.0 ) ).r * uDepthMax;
+        seaDepth = mix( uDepthMax, seaDepth, smoothstep( 0.0, 0.015, inside ) );
+
+        float shallow = 1.0 - smoothstep( 0.0, uDepthMax * 0.75, seaDepth );
+        diffuseColor.rgb = mix( diffuseColor.rgb, uShallow, shallow * 0.7 );
+
+        // SEDNO NAPRAWY MIGOTANIA: tam, gdzie dno zbliża się do tafli,
+        // woda przestaje istnieć, zamiast walczyć z terenem o bufor głębokości.
+        diffuseColor.a *= smoothstep( 0.0, 3.5, seaDepth );
+
+        // Błysk słońca gaśnie razem z falami — inaczej zostałby biały szum.
+        specularStrength *= 0.35 + 0.65 * detailFade;
+      `
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        '#include <normal_fragment_maps>\nnormal = waterNormal;'
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        /* glsl */ `
+        #include <opaque_fragment>
+
+        // Fresnel (przybliżenie Schlicka dla n = 1.33): pod kątem woda jest
+        // lustrem nieba, pionowo — własną barwą. To ten jeden efekt odpowiada
+        // za to, że tafla „ma kierunek", a nie jest płaską plamą.
+        vec3 viewDir = normalize( cameraPosition - vWorldPos );
+        float fres = 0.02 + 0.98 * pow( 1.0 - clamp( dot( waterNormal, viewDir ), 0.0, 1.0 ), 5.0 );
+        gl_FragColor.rgb = mix( gl_FragColor.rgb, uSky, fres * 0.78 );
+
+        // Piana na płyciznach — wąski pas pod linią brzegową, modulowany
+        // falą, żeby nie wyglądał jak narysowany cyrklem.
+        float crest = 0.55 + 0.45 * sin( dot( wp, vec2( 0.055, 0.041 ) ) + uTime * 0.9 );
+        float foam = smoothstep( 3.2, 0.8, seaDepth ) * smoothstep( 0.15, 0.9, seaDepth ) * crest;
+        gl_FragColor.rgb = mix( gl_FragColor.rgb, uFoam, foam * 0.55 );
+        gl_FragColor.a = max( gl_FragColor.a, foam * 0.5 );
+      `
+      );
+  };
+
+  if (lowQuality) mat.defines = { WATER_LOW: '' };
+
+  const mesh = new THREE.Mesh(groundPlane(WATER_SIZE, WATER_SIZE), mat);
   mesh.position.y = SEA_LEVEL;
   mesh.renderOrder = 1;
-  mesh.name = 'water';
+  mesh.name = 'water'; // UWAGA: nazwa jest kontraktem dla weather.js
+  return { mesh, uniforms };
+}
+
+/* ------------------------------------------------------------------ */
+/*  3b. PIERŚCIEŃ HORYZONTU (koniec świata)                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Mapa ma bok 90 km, a kamera widzi 70 km. Przy gęstości mgły odpowiadającej
+ * najlepszej pogodzie (widzialność 51 km) na dystansie 45 km zostaje jeszcze
+ * ~9,7 % kontrastu — czyli z powietrza WIDAĆ, gdzie kończy się teren:
+ * prosta pozioma kreska, za którą zaczyna się sama woda.
+ *
+ * Pierścień to kilka „obręczy" kwadratowych wyprowadzonych na zewnątrz mapy.
+ * Obręcz r = 1.0 ma DOKŁADNIE wysokości brzegowych wierzchołków siatki terenu
+ * (ta sama tablica `heights`), więc szew jest szczelny; dalsze opadają pod
+ * poziom morza, więc ląd po prostu przechodzi w ocean i ginie w mgle.
+ *
+ * To TYLKO dekoracja — fizyka nadal zna wyłącznie terrainHeightMesh()
+ * z terrain.js i nic tu nie zmieniamy w jej źródle prawdy.
+ */
+function buildHorizonSkirt(heights, n) {
+  const seg = n - 1;
+  const half = WORLD_SIZE / 2;
+
+  // obchód brzegu siatki zgodnie z ruchem wskazówek: 4 * seg punktów
+  const border = [];
+  const push = (ix, iy) => {
+    const w = _vertexToWorld(ix, iy, seg);
+    border.push({ x: w.x, z: w.z, h: heights[iy * n + ix] });
+  };
+  for (let ix = 0; ix < seg; ix++) push(ix, 0);
+  for (let iy = 0; iy < seg; iy++) push(seg, iy);
+  for (let ix = seg; ix > 0; ix--) push(ix, seg);
+  for (let iy = seg; iy > 0; iy--) push(0, iy);
+
+  const P = border.length; // 4 * seg = 1280
+  const rings = SKIRT_RINGS;
+  const R = rings.length;
+
+  const pos = new Float32Array(P * R * 3);
+  const col = new Float32Array(P * R * 3);
+  const c = new THREE.Color();
+
+  for (let r = 0; r < R; r++) {
+    const ring = rings[r];
+    for (let i = 0; i < P; i++) {
+      const b = border[i];
+      const h = r === 0 ? b.h : b.h * ring.k + ring.add;
+      const o = (r * P + i) * 3;
+      pos[o] = b.x * ring.scale;
+      pos[o + 1] = h;
+      pos[o + 2] = b.z * ring.scale;
+
+      if (h < SEA_LEVEL) {
+        c.setRGB(0.19, 0.24, 0.26, THREE.SRGBColorSpace); // dno — i tak pod wodą
+      } else {
+        const t = terrainColor(h, 0.12);
+        c.setRGB(t[0], t[1], t[2], THREE.SRGBColorSpace);
+      }
+      col[o] = c.r;
+      col[o + 1] = c.g;
+      col[o + 2] = c.b;
+    }
+  }
+
+  const idx = [];
+  for (let r = 0; r < R - 1; r++) {
+    for (let i = 0; i < P; i++) {
+      const j = (i + 1) % P;
+      const a = r * P + i;
+      const b = r * P + j;
+      const d = (r + 1) * P + i;
+      const e = (r + 1) * P + j;
+      idx.push(a, d, b, b, d, e);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+
+  const mesh = new THREE.Mesh(
+    geo,
+    new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide })
+  );
+  mesh.name = 'horizonSkirt';
   return mesh;
 }
 
@@ -615,8 +891,14 @@ function buildAirport(ap, shared) {
   const lz = (s) => -s;
 
   /* --- obrys: trawa / beton wokół pasa --- */
+  /* Wysokości nawierzchni: każda warstwa MUSI leżeć na innym poziomie.
+   * Droga kołowania i jej łączniki miały dotąd identyczne y = 0.22 i częściowo
+   * się pokrywały — dwie współpłaszczyznowe powierzchnie to gwarantowane
+   * migotanie niezależnie od precyzji bufora. Rozsuwamy je, zostawiając pas
+   * startowy na niezmienionym 0.30 (podniesienie zatopiłoby koła w asfalcie,
+   * bo fizyka stawia samolot na terrainHeightMesh, nie na tej siatce). */
   const skirt = new THREE.Mesh(groundPlane(W + 220, L + 520), shared.matSkirt);
-  skirt.position.y = 0.12;
+  skirt.position.y = 0.08;
   grp.add(skirt);
 
   /* --- nawierzchnia pasa --- */
@@ -629,18 +911,18 @@ function buildAirport(ap, shared) {
 
   /* --- droga kołowania + płyta postojowa --- */
   const taxi = new THREE.Mesh(groundPlane(45, L * 0.72), shared.matConcrete);
-  taxi.position.set(lx(W / 2 + 95), 0.22, lz(0));
+  taxi.position.set(lx(W / 2 + 95), 0.16, lz(0));
   grp.add(taxi);
+
+  const apron = new THREE.Mesh(groundPlane(260, 460), shared.matConcrete);
+  apron.position.set(lx(W / 2 + 250), 0.22, lz(0));
+  grp.add(apron);
 
   for (const s of [L * 0.3, -L * 0.3]) {
     const link = new THREE.Mesh(groundPlane(190, 42), shared.matConcrete);
-    link.position.set(lx(W / 2 + 50), 0.22, lz(s));
+    link.position.set(lx(W / 2 + 50), 0.26, lz(s));
     grp.add(link);
   }
-
-  const apron = new THREE.Mesh(groundPlane(260, 460), shared.matConcrete);
-  apron.position.set(lx(W / 2 + 250), 0.24, lz(0));
-  grp.add(apron);
 
   /* --- terminal --- */
   const terminalX = lx(W / 2 + 430);
@@ -1178,7 +1460,14 @@ function buildVegetation() {
 /*  7. ŚWIAT                                                           */
 /* ------------------------------------------------------------------ */
 
-export function createWorld(scene) {
+/**
+ * @param {THREE.Scene} scene
+ * @param {{ quality?: 'high' | 'low' }} [options]
+ *        'low' = tryb oszczędny (telefon): mniej oktaw fali na wodzie.
+ *        Pominięcie argumentu zachowuje dotychczasowe wywołanie createWorld(scene).
+ */
+export function createWorld(scene, options) {
+  const lowQuality = !!options && options.quality === 'low';
   const root = new THREE.Group();
   root.name = 'world';
   scene.add(root);
@@ -1204,11 +1493,18 @@ export function createWorld(scene) {
   const ambientLight = new THREE.AmbientLight(0xffffff, 0.18);
   root.add(ambientLight);
 
-  /* --- teren i woda --- */
-  const terrain = buildTerrain();
+  /* --- teren, pierścień horyzontu i woda --- */
+  const built = buildTerrain();
+  const terrain = built.mesh;
   root.add(terrain);
 
-  const water = buildWater();
+  const horizonSkirt = buildHorizonSkirt(built.heights, built.n);
+  root.add(horizonSkirt);
+
+  const seaDepthTex = makeSeaDepthTexture(built.heights, built.n);
+  const waterBuilt = buildWater(seaDepthTex, built.n, lowQuality);
+  const water = waterBuilt.mesh;
+  const waterUniforms = waterBuilt.uniforms;
   root.add(water);
 
   /* --- współdzielone geometrie i materiały lotnisk --- */
@@ -1248,13 +1544,19 @@ export function createWorld(scene) {
   const vegetation = buildVegetation();
   for (const m of vegetation.meshes) root.add(m);
 
-  /* --- cień samolotu --- */
-  const shadowGeo = new THREE.CircleGeometry(1, 24);
+  /* --- cień samolotu ---
+   * Pełnoprawne cienie (shadow map) odrzucone świadomie — uzasadnienie
+   * liczbowe w docs/poprawa-grafiki.md. Tutaj tanie ulepszenie: zamiast
+   * twardego krążka używamy miękkiej plamy, czyli alfy z tekstury chmur
+   * (ta sama, już wczytana — zero dodatkowej pamięci). Cień realnego
+   * samolotu nigdy nie ma ostrej krawędzi, bo słońce ma 0,5° średnicy. */
+  const shadowGeo = new THREE.CircleGeometry(1, 20);
   shadowGeo.rotateX(-Math.PI / 2);
   const shadowMat = new THREE.MeshBasicMaterial({
     color: 0x0b1208,
+    alphaMap: clouds.mesh.material.map,
     transparent: true,
-    opacity: 0.35,
+    opacity: 0.4,
     depthWrite: false,
   });
   const aircraftShadow = new THREE.Mesh(shadowGeo, shadowMat);
@@ -1294,11 +1596,18 @@ export function createWorld(scene) {
       skyDome.scale.setScalar(Math.min(1, Math.max(0.05, (far * 0.9) / SKY_RADIUS)));
     }
 
-    // --- woda: dryf tekstury + delikatne pulsowanie jasności ---
-    if (water.material.map) {
-      water.material.map.offset.x = (t * 0.004) % 1;
-      water.material.map.offset.y = (Math.sin(t * 0.07) * 0.02) % 1;
+    /* --- woda ---
+     * Zegar fal oraz dwie barwy pochodne, przeliczane z pól, które NADPISUJE
+     * weather.js: `water.material.color` (barwa akwenu) i `scene.fog.color`
+     * (barwa powietrza). Dzięki temu odbicie nieba i płycizny same podążają
+     * za pogodą, a weather.js nie musi wiedzieć o istnieniu shadera. */
+    waterUniforms.uTime.value = t;
+    if (scene.fog && scene.fog.color) {
+      waterUniforms.uSky.value.copy(scene.fog.color);
     }
+    // płycizna = barwa akwenu rozjaśniona i przesunięta ku turkusowi
+    waterUniforms.uShallow.value.copy(water.material.color).lerp(SHALLOW_TINT, 0.55);
+    waterUniforms.uFoam.value.copy(waterUniforms.uSky.value).lerp(FOAM_TINT, 0.7);
     water.material.opacity = 0.84 + Math.sin(t * 0.5) * 0.02;
 
     // --- pozycja obserwatora: na niej opiera się roślinność i billboardy ---
@@ -1361,7 +1670,8 @@ export function createWorld(scene) {
         aircraftShadow.visible = true;
         aircraftShadow.position.set(aircraftPosition.x, gh + 0.5, aircraftPosition.z);
         aircraftShadow.scale.setScalar(22 + agl * 0.045);
-        aircraftShadow.material.opacity = 0.35 * fade * fade;
+        // miękka plama gubi trochę gęstości na krawędziach — stąd 0.45 zamiast 0.35
+        aircraftShadow.material.opacity = 0.45 * fade * fade;
       } else {
         aircraftShadow.visible = false;
       }
@@ -1387,6 +1697,10 @@ export function createWorld(scene) {
         }
       }
     });
+    // mapa głębin nie wisi na żadnym polu materiału (siedzi w uniformie),
+    // więc traverse jej nie znajdzie — dokładamy ją ręcznie
+    textures.add(seaDepthTex);
+
     // geometrie współdzielone, które mogły nie trafić do żadnego mesha
     geometries.add(shared.geoLightBox);
     geometries.add(shared.geoLightSphere);

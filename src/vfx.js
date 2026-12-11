@@ -399,7 +399,16 @@ class ParticlePool {
         uDust: { value: new THREE.Color(0.74, 0.67, 0.52) },
         uScale: { value: 900 }, // px na metr w odległości 1 m (przybliżenie)
       },
+      // Fragmenty `logdepthbuf_*` są konieczne, żeby ten shader liczył głębokość
+      // tak samo jak reszta sceny, gdy w rendererze włączony jest
+      // `logarithmicDepthBuffer`. Bez nich cząsteczki zapisują zwykłe
+      // `gl_FragCoord.z`, przegrywają test głębokości z terenem i znikają —
+      // dym spod opon oraz kurz przy kołowaniu przestają być widoczne.
+      // Przy wyłączonym buforze logarytmicznym te fragmenty rozwijają się
+      // do pustego kodu, więc dodanie ich nic nie kosztuje.
       vertexShader: [
+        '#include <common>',
+        '#include <logdepthbuf_pars_vertex>',
         'attribute float aSize;',
         'attribute float aAlpha;',
         'attribute float aTint;',
@@ -413,14 +422,18 @@ class ParticlePool {
         '  float d = max(1.0, -mv.z);',
         '  gl_PointSize = clamp(aSize * uScale / d, 1.0, 140.0);',
         '  gl_Position = projectionMatrix * mv;',
+        '  #include <logdepthbuf_vertex>',
         '}',
       ].join('\n'),
       fragmentShader: [
+        '#include <common>',
+        '#include <logdepthbuf_pars_fragment>',
         'uniform vec3 uSmoke;',
         'uniform vec3 uDust;',
         'varying float vAlpha;',
         'varying float vTint;',
         'void main() {',
+        '  #include <logdepthbuf_fragment>',
         '  vec2 d = gl_PointCoord - vec2(0.5);',
         '  float r = length(d);',
         '  float a = smoothstep(0.5, 0.08, r) * vAlpha;',

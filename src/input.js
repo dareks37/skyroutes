@@ -3,12 +3,21 @@
  *
  * Moduł nie ma żadnych zależności zewnętrznych. Udostępnia obiekt `controls`,
  * który jest odczytywany co klatkę przez model lotu:
- *   { pitch: -1..1, roll: -1..1, yaw: -1..1, throttle: 0..1, brakes: boolean }
+ *   { pitch: -1..1, roll: -1..1, yaw: -1..1, throttle: 0..1, brakes: boolean,
+ *     spoilers: 0..3, reverse: boolean }
  *
  * Konwencja znaków (oczekiwana przez physics.js):
  *   pitch = +1  -> dziób w górę   (klawisz S / strzałka w dół)
  *   roll  = +1  -> przechył w prawo (klawisz D / strzałka w prawo)
  *   yaw   = +1  -> ogon w prawo   (klawisz E)
+ *
+ * Hamulce aerodynamiczne i rewers są obsługiwane TU, a nie przez
+ * `consumeActions()`:
+ *   `spoilers` to położenie DŹWIGNI (0-3), a nie zdarzenie — ma przeżyć
+ *      pauzę i utratę fokusu, więc nie jest akcją jednorazową;
+ *   `reverse` to akcja TRZYMANA, dokładnie jak `brakes`.
+ * Dzięki temu `physics.js` czyta oba pola wprost z `controls` i integracja
+ * nie wymaga żadnej zmiany w `main.js`.
  *
  * KONTRAKT Z physics.js (ważne!)
  *   physics.js rozpoznaje „drążek w neutrum" testem `Math.abs(ctrl.roll) < 0.05`.
@@ -41,6 +50,10 @@ const CONTROL_DEADZONE = 0.05;
 // Po tylu sekundach bez żadnego zdarzenia klawiatury, przy braku fokusu okna,
 // uznajemy klawisz za „martwy" (zgubiony keyup) i zwalniamy go.
 const STUCK_KEY_TIMEOUT = 1.5;
+
+// Liczba położeń dźwigni spoilerów ponad zerem (0 = schowane, 3 = pełne).
+// Musi być zgodna ze stałą SPOILER_NOTCHES w physics.js.
+const SPOILER_NOTCHES = 3;
 
 /* ------------------------------------------------------------------ */
 /*  Pomocnicze                                                          */
@@ -116,6 +129,12 @@ export function createInput() {
   let kbBrake = false;
   let tBrake = false;
 
+  // Dźwignia spoilerów: 0 = schowane … 3 = pełne wysunięcie.
+  let spoilerNotch = 0;
+  // Rewers — akcja trzymana, osobno z klawiatury i z dotyku.
+  let kbReverse = false;
+  let tReverse = false;
+
   const keys = new Set(); // aktualnie wciśnięte kody klawiszy
 
   // Zegar modułu (narastany z dt) i znacznik ostatniego zdarzenia klawiatury —
@@ -125,7 +144,15 @@ export function createInput() {
 
   const actions = { gear: false, flaps: false, view: false, pause: false, timewarp: false };
 
-  const controls = { pitch: 0, roll: 0, yaw: 0, throttle: 0, brakes: false };
+  const controls = {
+    pitch: 0,
+    roll: 0,
+    yaw: 0,
+    throttle: 0,
+    brakes: false,
+    spoilers: 0,   // położenie dźwigni hamulców aerodynamicznych 0..3
+    reverse: false, // odwracacze ciągu — trzymane
+  };
 
   /* --------------------------- DOM --------------------------- */
 
@@ -151,6 +178,33 @@ export function createInput() {
   function moveKnob(px, py) {
     if (!knobEl) return;
     knobEl.style.transform = `translate(${px.toFixed(1)}px, ${py.toFixed(1)}px)`;
+  }
+
+  /* --------------- dźwignia spoilerów (wspólna dla klawiszy i dotyku) --------------- */
+
+  // Przycisk dotykowy spoilerów jest budowany z JS (patrz `ensureTouchButton`),
+  // więc trzymamy do niego uchwyt, żeby malować na nim bieżące położenie.
+  let spoilerBtn = null;
+
+  /** Odświeża napis i podświetlenie przycisku SPOIL wg położenia dźwigni. */
+  function paintSpoilers() {
+    if (!spoilerBtn) return;
+    const label = spoilerNotch > 0 ? `SPOIL ${spoilerNotch}` : 'SPOIL';
+    if (spoilerBtn.textContent !== label) spoilerBtn.textContent = label;
+    spoilerBtn.classList.toggle('on', spoilerNotch > 0);
+  }
+
+  /** Cykl 0 → 1 → 2 → 3 → 0. Jeden klawisz (X) i jeden przycisk dotykowy. */
+  function cycleSpoilers() {
+    spoilerNotch = (spoilerNotch + 1) % (SPOILER_NOTCHES + 1);
+    paintSpoilers();
+  }
+
+  /** Natychmiastowe schowanie (klawisz Z) — ucieczka, gdy spoilery wyjdą za nisko. */
+  function stowSpoilers() {
+    if (spoilerNotch === 0) return;
+    spoilerNotch = 0;
+    paintSpoilers();
   }
 
   /* ----------------------- klawiatura ------------------------ */
@@ -227,12 +281,22 @@ export function createInput() {
       return;
     }
 
+    // Rewers — trzymany, dokładnie jak hamulce.
+    if (id === 'KeyR') {
+      kbReverse = true;
+      return;
+    }
+
     if (!e.repeat) {
       // akcje jednorazowe (bez autorepeatu)
       if (id === 'KeyG') actions.gear = true;
       else if (id === 'KeyF') actions.flaps = true;
       else if (id === 'KeyC') actions.view = true;
       else if (id === 'KeyT') actions.timewarp = true;
+      // Dźwignia spoilerów: X przestawia o jedno położenie dalej (z zawijaniem),
+      // Z chowa od razu. Stan trzymamy tutaj — to dźwignia, nie zdarzenie.
+      else if (id === 'KeyX') cycleSpoilers();
+      else if (id === 'KeyZ') stowSpoilers();
     }
 
     const step = throttleStepFor(id);
@@ -244,6 +308,7 @@ export function createInput() {
     lastKeyEventS = clockS;
     keys.delete(id);
     if (id === 'Space') kbBrake = false;
+    if (id === 'KeyR') kbReverse = false;
     // Po puszczeniu Cmd/Win czyścimy resztę — keyupy dla klawiszy wciśniętych
     // w trakcie trzymania Cmd nigdy nie dotrą.
     if (isMetaKey(id)) releaseNonModifiers();
@@ -253,6 +318,7 @@ export function createInput() {
   function releaseKeys() {
     keys.clear();
     kbBrake = false;
+    kbReverse = false;
   }
 
   /** Zwalnia wszystko poza modyfikatorami (ratunek po zgubionych keyupach). */
@@ -263,6 +329,7 @@ export function createInput() {
     });
     stuck.forEach((id) => keys.delete(id));
     kbBrake = false;
+    kbReverse = false;
   }
 
   /* -------------------- dotyk: drążek ------------------------ */
@@ -365,6 +432,8 @@ export function createInput() {
     if (act === 'yawL') tYaw = -1;
     else if (act === 'yawR') tYaw = 1;
     else if (act === 'brake') tBrake = true;
+    else if (act === 'reverse') tReverse = true;
+    else if (act === 'spoilers') cycleSpoilers();
     else if (act === 'gear') actions.gear = true;
     else if (act === 'flaps') actions.flaps = true;
     else if (act === 'view') actions.view = true;
@@ -373,6 +442,10 @@ export function createInput() {
   function releaseAct(act) {
     if (act === 'yawL' || act === 'yawR') tYaw = 0;
     else if (act === 'brake') tBrake = false;
+    else if (act === 'reverse') tReverse = false;
+    // `btnUp` zdejmuje klasę `on` z każdego przycisku; dla dźwigni spoilerów
+    // podświetlenie ma jednak zostać, gdy wysunięcie jest > 0.
+    else if (act === 'spoilers') paintSpoilers();
   }
 
   function btnDown(e) {
@@ -415,6 +488,8 @@ export function createInput() {
     heldButtons.clear();
     tYaw = 0;
     tBrake = false;
+    tReverse = false;
+    paintSpoilers(); // pętla wyżej zdjęła `on` ze wszystkich przycisków
   }
 
   /** Pełne rozbrojenie wejścia: klawisze + dotyk + osie wygładzane. */
@@ -428,6 +503,9 @@ export function createInput() {
     controls.roll = 0;
     controls.yaw = 0;
     controls.brakes = false;
+    controls.reverse = false;
+    // `controls.spoilers` NIE jest zerowane: to położenie dźwigni, a nie
+    // wciśnięty klawisz. Ma przeżyć pauzę i utratę fokusu okna.
   }
 
   /** pointerup/pointercancel, które NIE trafiły w swój element (drążek ukryty,
@@ -481,7 +559,34 @@ export function createInput() {
     throttleEl.addEventListener('contextmenu', (e) => e.preventDefault());
   }
 
+  /**
+   * Dokłada przycisk dotykowy do istniejącego kontenera `#touchBtns`.
+   *
+   * `index.html` należy do innego modułu, więc nowych przycisków nie da się
+   * dopisać w znaczniku. Nie jest to jednak potrzebne: `#touchBtns` to zwykła
+   * siatka, a reguły `#touchBtns button` i `#touchBtns button.on` ze
+   * `style.css` obejmują każdy przycisk-potomka — nowe elementy dziedziczą
+   * wygląd i podświetlenie bez żadnej zmiany w arkuszu stylów.
+   */
+  function ensureTouchButton(act, label) {
+    if (!btnsEl || !doc) return null;
+    const existing = btnsEl.querySelector(`button[data-act="${act}"]`);
+    if (existing) return existing;
+    const node = doc.createElement('button');
+    node.dataset.act = act;
+    node.textContent = label;
+    node.type = 'button';
+    btnsEl.appendChild(node);
+    return node;
+  }
+
   if (btnsEl) {
+    spoilerBtn = ensureTouchButton('spoilers', 'SPOIL');
+    ensureTouchButton('reverse', 'REW');
+    paintSpoilers();
+
+    // Zapytanie idzie PO dołożeniu przycisków, więc nowe dostają ten sam
+    // komplet nasłuchów co te z index.html.
     const nodes = btnsEl.querySelectorAll('button[data-act]');
     nodes.forEach((node) => {
       node.addEventListener('pointerdown', btnDown, { passive: false });
@@ -547,12 +652,16 @@ export function createInput() {
     controls.yaw = deadzone(clamp(strongest(kbYaw, tYaw), -1, 1));
     controls.throttle = clamp(throttle, 0, 1);
     controls.brakes = kbBrake || tBrake;
+    controls.spoilers = spoilerNotch;
+    controls.reverse = kbReverse || tReverse;
 
     if (!enabled) {
       controls.pitch = 0;
       controls.roll = 0;
       controls.yaw = 0;
       controls.brakes = false;
+      controls.reverse = false;
+      // Dźwignia spoilerów zostaje tam, gdzie ją zostawił pilot.
     }
   }
 
@@ -579,6 +688,12 @@ export function createInput() {
     tPitch = tRoll = tYaw = 0;
     tBrake = false;
     kbBrake = false;
+    tReverse = false;
+    kbReverse = false;
+    spoilerNotch = 0; // nowy lot = dźwignia schowana
+    controls.spoilers = 0;
+    controls.reverse = false;
+    paintSpoilers();
     stickPointer = null;
     throttlePointer = null;
     lastKeyEventS = clockS;
@@ -608,6 +723,20 @@ export function createInput() {
     paintThrottle();
   }
 
+  /**
+   * Ustawia dźwignię spoilerów z zewnątrz (0..3).
+   *
+   * Opcjonalne — fizyka ma własny automat ziemny i NIE wymaga tego wywołania.
+   * Przydaje się tylko wtedy, gdy integrator chce, żeby po samoczynnym
+   * wysunięciu spoilerów na pasie dźwignia gracza pokazywała to samo
+   * położenie (inaczej kolejne naciśnięcie X rusza od jego ostatniej wartości).
+   */
+  function setSpoilers(v) {
+    spoilerNotch = clamp(Math.round(Number(v) || 0), 0, SPOILER_NOTCHES);
+    controls.spoilers = spoilerNotch;
+    paintSpoilers();
+  }
+
   instance = {
     isTouch,
     controls,
@@ -616,6 +745,7 @@ export function createInput() {
     setEnabled,
     showTouchUI,
     setThrottle,
+    setSpoilers,
     reset,
     get enabled() {
       return enabled;

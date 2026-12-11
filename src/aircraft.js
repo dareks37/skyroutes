@@ -31,6 +31,12 @@ export const AIRCRAFT = [
       maxLandingSpeed: 96,
       brakeForce: 0.55,
       steerRate: 0.22,
+      // Ogromne skrzydło i wielopolowe spoilery — przy pełnym wysunięciu opór
+      // rośnie najmocniej z całej trójki, ale masa 520 t i tak robi swoje.
+      spoilerDrag: 1.5,
+      // Rewers na 4 z 6 silników (dwa skrajne go nie mają) — stąd mniej niż
+      // w B737, mimo że silników jest trzy razy więcej.
+      reverseEfficiency: 0.36,
     },
   },
   {
@@ -59,6 +65,13 @@ export const AIRCRAFT = [
       maxLandingSpeed: 90,
       brakeForce: 0.65,
       steerRate: 0.26,
+      // Rozbudowane spoilery na całej rozpiętości, ale skrzydło jest
+      // „czystsze" aerodynamicznie niż u An-225.
+      spoilerDrag: 1.4,
+      // W A380 odwracacze ciągu mają TYLKO dwa wewnętrzne silniki z czterech
+      // (zewnętrzne wisiałyby poza pasem i zasysałyby brud) — połowa mocy
+      // hamowania w porównaniu z maszyną, w której rewers ma każdy silnik.
+      reverseEfficiency: 0.24,
     },
   },
   {
@@ -87,6 +100,11 @@ export const AIRCRAFT = [
       maxLandingSpeed: 78,
       brakeForce: 0.9,
       steerRate: 0.45,
+      // Małe skrzydło = mniejsza powierzchnia spoilerów, więc czysty przyrost
+      // oporu jest najskromniejszy. Za to lekki kadłub hamuje najszybciej.
+      spoilerDrag: 1.2,
+      // Oba silniki mają rewers kaskadowy — pełne 45 % ciągu nominalnego.
+      reverseEfficiency: 0.45,
     },
   },
 ];

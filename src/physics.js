@@ -29,6 +29,58 @@ const GROUND_STICK = 0.5;     // do tylu metrów nad terenem koła wciąż „tr
 
 const BANK_DEGENERATE = 0.02; // cos(pitch) poniżej tej wartości = przechył nieokreślony
 
+/* ------------------------------------------------------------------ */
+/*  Hamulce aerodynamiczne (spoilery)                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Dźwignia spoilerów ma cztery położenia (0-3), ale fizyka widzi wartość
+ * CIĄGŁĄ 0..1. Powód: sam skok 0→3 w jednej klatce dawałby skokowy przyrost
+ * oporu i natychmiastową utratę siły nośnej tuż nad pasem — dokładnie to,
+ * czego mamy uniknąć. Płyta wychodzi w ok. 1,7 s, chowa się w 1,5 s, więc
+ * pilot ma czas zareagować, a przyrost oporu jest gładki.
+ */
+const SPOILER_NOTCHES = 3;
+const SPOILER_EXTEND_TIME = 1.7;  // pełne wysunięcie [s]
+const SPOILER_RETRACT_TIME = 1.5; // pełne schowanie [s]
+
+/** O ile rośnie efektywna prędkość przeciągnięcia przy pełnych spoilerach. */
+const SPOILER_STALL_PENALTY = 0.10;
+/** Dodatkowe opadanie przy pełnych spoilerach [m/s] (~354 ft/min).
+ *  Tyle daje realna dźwignia speedbrake na podejściu; więcej (próbowałem 2,5)
+ *  spycha An-225 na pas z v/s przekraczającym próg katastrofy z main.js. */
+const SPOILER_SINK = 1.8;
+/** Ile siły nośnej na pasie kasują pełne spoilery (0..1). */
+const SPOILER_LIFT_DUMP = 0.90;
+
+/**
+ * Ułamek ciężaru, który skrzydło niesie jeszcze PO przyziemieniu przy
+ * prędkości przeciągnięcia. Po opuszczeniu dziobu kąt natarcia spada, więc
+ * nie jest to pełne 1,0 — ale przy prędkości przyziemienia (1,2-1,4 Vs)
+ * iloczyn i tak przekracza jedynkę i koła są praktycznie odciążone.
+ * To jest fizyczny powód, dla którego spoilery są ważniejsze od własnego
+ * oporu: bez nich hamulce kół nie mają w co gryźć.
+ */
+const GROUND_LIFT = 0.90;
+/** Minimalny docisk kół — hamulce nigdy nie są całkiem martwe. */
+const MIN_WHEEL_LOAD = 0.06;
+
+/* ------------------------------------------------------------------ */
+/*  Odwracacze ciągu (rewers)                                          */
+/* ------------------------------------------------------------------ */
+
+const REVERSE_DEPLOY_TIME = 1.5; // rozkładanie odwracaczy [s]
+const REVERSE_STOW_TIME = 1.2;   // chowanie [s]
+/** Poniżej tej prędkości rewers w ogóle się nie rozłoży [m/s] (~39 kt). */
+const REVERSE_ARM_SPEED = 20;
+/** Rozłożony rewers chowa się sam poniżej tej prędkości [m/s] (~29 kt) —
+ *  realne silniki robią to, żeby nie zassać własnych spalin i brudu z pasa. */
+const REVERSE_STOW_SPEED = 15;
+/** Poniżej tej prędkości siła rewersu liniowo zanika do zera [m/s].
+ *  Dzięki temu przy v → 0 siła hamująca też dąży do 0 i samolot nie cofa
+ *  się ani nie drga na granicy `Math.max(0, …)`. */
+const REVERSE_FADE_SPEED = 25;
+
 function clamp(v, a, b) {
   return v < a ? a : v > b ? b : v;
 }
@@ -99,6 +151,22 @@ export class FlightModel {
     this.onGround = true;
     this.gearDown = true;
     this.flaps = 0; // 0..2
+
+    /* ---- hamulce aerodynamiczne ---- */
+    /** Faktyczne wysunięcie spoilerów 0..1 (wartość ciągła — tego używa fizyka). */
+    this.spoilers = 0;
+    /** Położenie dźwigni 0..3 PO uwzględnieniu automatu — to czyta HUD. */
+    this.spoilerNotch = 0;
+    /** Pilot wysunął spoilery w powietrzu => po przyziemieniu wyjdą same. */
+    this.spoilersArmed = false;
+    /** Automat trzyma pełne wysunięcie (kasuje go dotknięcie dźwigni). */
+    this._autoSpoilers = false;
+    this._prevCtrlSpoilers = 0;
+
+    /* ---- odwracacze ciągu ---- */
+    /** Faktyczne rozłożenie odwracaczy 0..1. */
+    this.reverse = 0;
+
     /** Hamowanie efektywne — suma spacji i hamulca postojowego. Czyta to HUD i audio. */
     this.brakes = false;
     /** Hamulec postojowy: trzyma maszynę na pasie, dopóki gracz nie naciśnie spacji. */
@@ -134,6 +202,12 @@ export class FlightModel {
     this.onGround = true;
     this.gearDown = true;
     this.flaps = 1;
+    this.spoilers = 0;
+    this.spoilerNotch = 0;
+    this.spoilersArmed = false;
+    this._autoSpoilers = false;
+    this._prevCtrlSpoilers = 0;
+    this.reverse = 0;
     this.brakes = true;
     this.parkingBrake = true; // uzbrojony na postoju — zwalnia go pierwsze naciśnięcie spacji
     this._prevCtrlBrakes = false;
@@ -192,7 +266,69 @@ export class FlightModel {
   get stallSpeedEffective() {
     const rho = airDensity(this.position.y);
     const flapBonus = 1 - this.flaps * 0.07;
-    return (this.perf.stallSpeed * flapBonus) / Math.sqrt(rho);
+    // Spoilery psują opływ górnej powierzchni skrzydła, więc płat „przeciąga"
+    // wcześniej. 10 % przy pełnym wysunięciu to wartość świadomie ostrożna:
+    // typowe podejście leci przy ok. 1,3 Vs, więc nawet pełne spoilery nie
+    // wpychają samolotu w przeciągnięcie (1,3 / 1,10 = 1,18 Vs — patrz docs).
+    const spoilerPenalty = 1 + this.spoilers * SPOILER_STALL_PENALTY;
+    return (this.perf.stallSpeed * flapBonus * spoilerPenalty) / Math.sqrt(rho);
+  }
+
+  /**
+   * Ułamek ciężaru spoczywający na kołach (0..1).
+   *
+   * Tuż po przyziemieniu skrzydło niesie jeszcze prawie cały samolot, więc
+   * hamulce kół prawie nie działają — dopiero spoilery „zrzucają" samolot na
+   * podwozie. W realnym lotnictwie to jest ICH GŁÓWNA ROLA; własny opór płyt
+   * jest dodatkiem. Bez tego członu hamulce działałyby jednakowo przy 180 kt
+   * i na postoju, a spoilery byłyby na pasie ozdobą.
+   *
+   * @param {number} stallSpeed  `stallSpeedEffective` z bieżącego kroku
+   */
+  _wheelLoad(stallSpeed) {
+    const q = (this.speed * this.speed) / (stallSpeed * stallSpeed);
+    const lift = GROUND_LIFT * q * (1 - SPOILER_LIFT_DUMP * this.spoilers);
+    return clamp(1 - lift, MIN_WHEEL_LOAD, 1);
+  }
+
+  /**
+   * Spoilery: pilot steruje skokowo (`ctrl.spoilers` = 0..3), powierzchnie
+   * wychodzą płynnie. Automat po przyziemieniu wymusza pełne wysunięcie,
+   * ale tylko jeśli pilot uzbroił spoilery w powietrzu.
+   */
+  _updateSpoilers(dt, ctrl) {
+    const cmd = clamp(Math.round(Number(ctrl.spoilers) || 0), 0, SPOILER_NOTCHES);
+
+    // Ruch dźwignią kasuje automat — pilot ma zawsze ostatnie słowo.
+    if (cmd !== this._prevCtrlSpoilers) {
+      this._prevCtrlSpoilers = cmd;
+      this._autoSpoilers = false;
+    }
+
+    // Uzbrojenie: wystarczy, że pilot wysunął spoilery choć raz w powietrzu.
+    if (!this.onGround && cmd > 0) this.spoilersArmed = true;
+
+    const notch = this._autoSpoilers ? SPOILER_NOTCHES : cmd;
+    this.spoilerNotch = notch;
+
+    const target = notch / SPOILER_NOTCHES;
+    const rate = target > this.spoilers ? 1 / SPOILER_EXTEND_TIME : 1 / SPOILER_RETRACT_TIME;
+    this.spoilers = clamp(this.spoilers + clamp(target - this.spoilers, -rate * dt, rate * dt), 0, 1);
+  }
+
+  /**
+   * Odwracacze ciągu: wyłącznie na ziemi i powyżej progu prędkości.
+   * Histereza (rozłożenie od 20 m/s, schowanie poniżej 15 m/s) zapobiega
+   * „klekotaniu" odwracaczy na granicy progu podczas wytracania prędkości.
+   */
+  _updateReverse(dt, ctrl) {
+    const deployed = this.reverse > 0.01;
+    const threshold = deployed ? REVERSE_STOW_SPEED : REVERSE_ARM_SPEED;
+    const want = !!ctrl.reverse && this.onGround && this.speed > threshold;
+
+    const target = want ? 1 : 0;
+    const rate = target > this.reverse ? 1 / REVERSE_DEPLOY_TIME : 1 / REVERSE_STOW_TIME;
+    this.reverse = clamp(this.reverse + clamp(target - this.reverse, -rate * dt, rate * dt), 0, 1);
   }
 
   _applyGroundAttitude() {
@@ -310,7 +446,12 @@ export class FlightModel {
 
   /**
    * @param {number} dt  krok czasu w sekundach
-   * @param {{pitch:number, roll:number, yaw:number, throttle:number, brakes:boolean}} ctrl
+   * @param {{pitch:number, roll:number, yaw:number, throttle:number, brakes:boolean,
+   *          spoilers?:number, reverse?:boolean}} ctrl
+   *   `spoilers` = położenie dźwigni 0..3 (brak pola = 0),
+   *   `reverse`  = odwracacze trzymane przez pilota (brak pola = false).
+   * @returns {{touchedDown:boolean, crashed:boolean, spoilersAuto:boolean}}
+   *   `spoilersAuto` = w tym kroku automat wysunął spoilery po przyziemieniu.
    */
   update(dt, ctrl) {
     if (this.crashed) return;
@@ -331,6 +472,12 @@ export class FlightModel {
     // Jedno pole dla reszty gry: HUD i dźwięk nie muszą wiedzieć, skąd bierze się hamowanie.
     this.brakes = ctrlBrakes || this.parkingBrake;
 
+    /* ---------- hamulce aerodynamiczne i rewers ---------- */
+    // `ctrl` może nie mieć tych pól (starsze wywołania, testy) — wtedy oba
+    // układy po prostu zostają schowane i model zachowuje się jak dotąd.
+    this._updateSpoilers(dt, ctrl);
+    this._updateReverse(dt, ctrl);
+
     // opóźnienie reakcji silników
     const spoolRate = 1 / (perf.mass > 200000 ? 4.5 : 2.5);
     this.spool += clamp(this.throttle - this.spool, -spoolRate * dt, spoolRate * dt);
@@ -339,12 +486,20 @@ export class FlightModel {
     const stallSpeed = this.stallSpeedEffective;
 
     /* ---------- siły wzdłuż osi lotu ---------- */
-    const thrust = this.spool * perf.thrust * Math.pow(rho, 0.85);
+    // Rewers: strumień idzie do przodu, więc ten sam `spool` daje siłę
+    // HAMUJĄCĄ. Pilot musi DODAĆ gazu, żeby mocniej hamować — na tym polega
+    // cały sens odwracacza. `revFade` wygasza siłę przy małej prędkości,
+    // żeby rewers nigdy nie zaczął cofać samolotu.
+    const revFade = clamp(this.speed / REVERSE_FADE_SPEED, 0, 1);
+    const revFactor = 1 - this.reverse * revFade * (1 + (perf.reverseEfficiency ?? 0.4));
+    const thrust = this.spool * perf.thrust * Math.pow(rho, 0.85) * revFactor;
 
     let dragMul = 1;
     if (this.gearDown) dragMul += 0.35;
     dragMul += this.flaps * 0.18;
     if (this.onGround) dragMul += 0.1;
+    // Hamulce aerodynamiczne — główny człon oporu dodawany przez spoilery.
+    dragMul += this.spoilers * (perf.spoilerDrag ?? 1.3);
     const drag = this.dragCoef * dragMul * rho * this.speed * this.speed;
 
     _fwd.set(0, 0, -1).applyQuaternion(this.quaternion);
@@ -354,7 +509,10 @@ export class FlightModel {
 
     if (this.onGround) {
       accel -= 0.9; // opór toczenia
-      if (this.brakes) accel -= perf.brakeForce * 4.5;
+      // Skuteczność hamulców kół zależy od tego, ile ciężaru faktycznie na
+      // nich spoczywa (patrz `_wheelLoad`). Na postoju (v = 0) docisk wynosi
+      // 1,0, więc hamulec postojowy ma pełną siłę jak dotąd.
+      if (this.brakes) accel -= perf.brakeForce * 4.5 * this._wheelLoad(stallSpeed);
     }
 
     this.speed = Math.max(0, this.speed + accel * dt);
@@ -427,6 +585,15 @@ export class FlightModel {
       this._rotateLocal(AXIS_X, -deficit * 0.5 * dt);
     }
 
+    // Spoilery zabierają część siły nośnej także POWYŻEJ prędkości
+    // przeciągnięcia — samolot po prostu tonie. 2,5 m/s przy pełnym
+    // wysunięciu to ok. 490 ft/min, czyli tyle, ile daje realna dźwignia
+    // speedbrake w zniżaniu. Celowo łagodnie: przy 50 m nad pasem daje to
+    // 20 s zapasu, a nie natychmiastowe uderzenie w ziemię.
+    if (!this.onGround && this.spoilers > 0.001) {
+      this.position.y -= this.spoilers * SPOILER_SINK * dt;
+    }
+
     /* ---------- kontakt z ziemią ---------- */
     // Test na CAŁYM odcinku przebytym w tym kroku, nie tylko w punkcie
     // końcowym — przy ×4 przyspieszenia czasu i spadku klatek samolot
@@ -460,7 +627,7 @@ export class FlightModel {
         if (scan.gearPen > -GROUND_STICK) this.position.y += scan.gearPen;
         else this.onGround = false;
       }
-      return { touchedDown: false, crashed: false };
+      return { touchedDown: false, crashed: false, spoilersAuto: false };
     }
 
     /* --- doszło do kontaktu: lądowanie, zderzenie czy kołowanie? --- */
@@ -468,12 +635,13 @@ export class FlightModel {
 
     if (reason) {
       this._crash(reason, scan);
-      return { touchedDown: false, crashed: true };
+      return { touchedDown: false, crashed: true, spoilersAuto: false };
     }
 
     // (a) lądowanie / (c) kołowanie — koła stają na nawierzchni
     this.position.y += scan.gearPen;
 
+    let spoilersAuto = false;
     if (!wasOnGround) {
       // moment przyziemienia — zapamiętujemy parametry do oceny
       this.lastTouchdown = {
@@ -487,12 +655,22 @@ export class FlightModel {
       };
       this.heading = (this.headingDeg * Math.PI) / 180;
       this.groundPitch = clamp(this.pitch, -0.02, 0.2);
+
+      // Uzbrojone spoilery wychodzą samoczynnie na maksimum — tak jak
+      // w realnym samolocie, gdzie wyłącznik „ground spoilers" zwalnia je
+      // przy obciążeniu podwozia. Uzbrojenie = pilot wysunął je w powietrzu.
+      if (this.spoilersArmed) {
+        this.spoilersArmed = false;
+        this._autoSpoilers = true;
+        this.spoilerNotch = SPOILER_NOTCHES;
+        spoilersAuto = true;
+      }
     }
 
     this.onGround = true;
     this.verticalSpeed = 0;
     this._applyGroundAttitude();
 
-    return { touchedDown: !wasOnGround, crashed: false };
+    return { touchedDown: !wasOnGround, crashed: false, spoilersAuto };
   }
 }
