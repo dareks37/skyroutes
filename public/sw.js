@@ -11,27 +11,57 @@
  *    zasobów nie da się zahardkodować — precache obejmuje wyłącznie zasoby
  *    o stałych adresach, reszta trafia do cache w czasie działania gry;
  *  - skipWaiting() i clients.claim() uruchamia dopiero wiadomość z aplikacji,
- *    żeby podmiana wersji nie przerwała trwającego lotu.
+ *    żeby podmiana wersji nie przerwała trwającego lotu;
+ *  - WSZYSTKIE adresy liczone są względem katalogu, w którym leży ten plik
+ *    (patrz BAZA poniżej) — dzięki temu ta sama paczka działa i z korzenia
+ *    domeny, i z podkatalogu typu https://dareks37.github.io/skyroutes/.
  *
  * Uwaga: service worker działa tylko na HTTPS albo na localhost.
  */
 
 /* Numer wersji — po każdej zmianie tego pliku podbij go ręcznie.
    Zmiana nazwy cache unieważnia stare zasoby przy aktywacji. */
-const CACHE_VERSION = 'v1';
+const CACHE_VERSION = 'v2';
 const CACHE_NAME = `sky-routes-${CACHE_VERSION}`;
 
-/* Tylko adresy stałe — pliki z hashem łapiemy w locie w handlerze fetch. */
+/* ------------------------------------------------------------------ */
+/*  Baza adresów — katalog, w którym leży ten plik                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Pełny adres katalogu service workera, zawsze zakończony ukośnikiem, np.:
+ *   https://dareks37.github.io/skyroutes/
+ *   https://moja-gra.netlify.app/
+ *
+ * `self.location` to adres samego pliku sw.js, więc `new URL('./', …)`
+ * daje jego katalog. Używamy tego zamiast `self.registration.scope`, bo
+ * BAZA musi być znana już przy wczytywaniu skryptu (listę PRECACHE budujemy
+ * na starcie), a `registration` bywa wtedy jeszcze niegotowe. Obie wartości
+ * i tak są identyczne — zasięg nigdy nie wychodzi ponad katalog pliku.
+ */
+const BAZA = new URL('./', self.location.href).href;
+
+/** Adres względny → pełny adres w obrębie paczki. */
+function wBazie(sciezka) {
+  return new URL(sciezka, BAZA).href;
+}
+
+/* Najczęściej używane adresy — liczone raz. */
+const URL_KORZEN = BAZA;                      // „/" aplikacji
+const URL_INDEX = wBazie('index.html');
+
+/* Tylko adresy stałe — pliki z hashem łapiemy w locie w handlerze fetch.
+   Ścieżki są WZGLĘDNE; dopiero wBazie() robi z nich pełne adresy. */
 const PRECACHE = [
-  '/',
-  '/index.html',
-  '/manifest.webmanifest',
-  '/icons/icon-192.png',
-  '/icons/icon-512.png',
-  '/icons/icon-maskable-512.png',
-  '/icons/apple-touch-icon-180.png',
-  '/icons/icon.svg',
-];
+  '',                                  // katalog aplikacji = jej strona główna
+  'index.html',
+  'manifest.webmanifest',
+  'icons/icon-192.png',
+  'icons/icon-512.png',
+  'icons/icon-maskable-512.png',
+  'icons/apple-touch-icon-180.png',
+  'icons/icon.svg',
+].map(wBazie);
 
 /* Typy zasobów trzymane w cache w czasie działania. */
 const CACHEABLE_DESTINATIONS = new Set([
@@ -163,15 +193,15 @@ async function obsluzNawigacje(event) {
     const preload = event.preloadResponse ? await event.preloadResponse : null;
     const res = preload || (await fetch(event.request));
     if (res && res.ok) {
-      cache.put('/index.html', res.clone()).catch(() => {});
-      cache.put('/', res.clone()).catch(() => {});
+      cache.put(URL_INDEX, res.clone()).catch(() => {});
+      cache.put(URL_KORZEN, res.clone()).catch(() => {});
     }
     return res;
   } catch {
     const zCache =
       (await cache.match(event.request, { ignoreSearch: true })) ||
-      (await cache.match('/index.html')) ||
-      (await cache.match('/'));
+      (await cache.match(URL_INDEX)) ||
+      (await cache.match(URL_KORZEN));
     if (zCache) return zCache;
     return new Response(OFFLINE_HTML, {
       status: 200,
@@ -217,6 +247,11 @@ self.addEventListener('fetch', (event) => {
   // Obce domeny i protokoły (rozszerzenia przeglądarki) zostawiamy w spokoju.
   if (url.origin !== self.location.origin) return;
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+
+  // Na GitHub Pages pod tą samą domeną stoją wszystkie projekty właściciela
+  // (dareks37.github.io/inny-projekt/). Do cache bierzemy wyłącznie to, co
+  // leży w katalogu naszej paczki — reszta idzie prosto do sieci.
+  if (!url.href.startsWith(BAZA)) return;
 
   // Zapytania z nagłówkiem Range (np. przewijanie wideo) — bez pośrednictwa.
   if (request.headers.has('range')) return;

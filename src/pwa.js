@@ -49,6 +49,28 @@ function trybDev() {
   return cicho(() => !!(import.meta && import.meta.env && import.meta.env.DEV), false);
 }
 
+/**
+ * Przedrostek adresów całej paczki, zawsze zakończony ukośnikiem.
+ *
+ * Vite podstawia tu w czasie budowania wartość `base` z vite.config.js:
+ *   - build domyślny          → '/'            (korzeń domeny, Netlify Drop)
+ *   - PUBLIC_BASE=/skyroutes/ → '/skyroutes/'  (GitHub Pages, podkatalog)
+ *
+ * Dlatego NIE WOLNO tu wpisywać '/sw.js' ani '/icons/...' na sztywno —
+ * na stronie projektu GitHub Pages takie adresy wskazują poza katalog gry.
+ * Service worker dodatkowo odmówiłby rejestracji: jego zasięg nie może
+ * wyjść ponad katalog, w którym leży plik.
+ */
+function bazaAplikacji() {
+  return cicho(() => {
+    const b = import.meta && import.meta.env ? import.meta.env.BASE_URL : null;
+    if (typeof b !== 'string' || b === '') return '/';
+    return b.endsWith('/') ? b : `${b}/`;
+  }, '/');
+}
+
+const BAZA = bazaAplikacji();
+
 /** Service worker wymaga HTTPS albo localhost. */
 function kontekstBezpieczny() {
   return cicho(() => {
@@ -134,13 +156,15 @@ function wstrzyknijStyle() {
 
 /**
  * @param {object} [opcje]
- * @param {string} [opcje.swUrl='/sw.js']     adres service workera
- * @param {string} [opcje.scope='/']          zasięg service workera
+ * @param {string} [opcje.swUrl]              adres service workera (domyślnie `${BASE_URL}sw.js`)
+ * @param {string} [opcje.scope]              zasięg service workera (domyślnie `BASE_URL`)
  * @param {number} [opcje.ukryjBanerDni=14]   na ile dni chować baner po odrzuceniu
  */
 export function createPwa(opcje = {}) {
-  const swUrl = opcje.swUrl || '/sw.js';
-  const scope = opcje.scope || '/';
+  // Domyślne wartości biorą się z `base` ustawionego przy budowaniu —
+  // patrz bazaAplikacji() wyżej oraz vite.config.js.
+  const swUrl = opcje.swUrl || `${BAZA}sw.js`;
+  const scope = opcje.scope || BAZA;
   const ukryjBanerDni = Number.isFinite(opcje.ukryjBanerDni) ? opcje.ukryjBanerDni : 14;
   const KLUCZ_BANER = 'skyroutes.pwa.banerOdrzucony';
 
@@ -510,7 +534,7 @@ export function createPwa(opcje = {}) {
 
       const ikona = DOC.createElement('img');
       ikona.className = 'pwa-ikona';
-      ikona.src = '/icons/icon-192.png';
+      ikona.src = `${BAZA}icons/icon-192.png`;
       ikona.alt = '';
       cicho(() => {
         ikona.addEventListener('error', () => {

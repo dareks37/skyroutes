@@ -25,6 +25,7 @@ import { createWeather, WEATHER_PRESET_LIST } from './weather.js';
 import { createVfx } from './vfx.js';
 import { createInstruments } from './instruments.js';
 import { createPwa } from './pwa.js';
+import { createCheatsheet } from './cheatsheet.js';
 
 /* ================================================================== */
 /*  Stałe                                                             */
@@ -410,10 +411,19 @@ const hud = createHUD();
 const audio = createSafe('audio.js', createAudio, AUDIO_STUB);
 
 /* Przyrządy pokładowe (sztuczny horyzont + HSI) — własny kontener w DOM. */
+
+/** Atrapa ściągawki — zgodna z API createCheatsheet(). */
+const CHEATSHEET_STUB = {
+  show() {}, hide() {}, toggle() {}, setVisible() {},
+  open() {}, close() {}, toggleOpen() {},
+  setAircraft() {}, refresh() {}, dispose() {},
+  isVisible: false, isOpen: false, isCompact: false, element: null, hotkey: 'H',
+};
 const inst = createSafe('instruments.js', () => createInstruments(), INSTRUMENTS_STUB);
 
 /* Warstwa PWA: service worker, pełny ekran, blokada wygaszania, wibracje. */
 const pwa = createSafe('pwa.js', createPwa, PWA_STUB);
+const cheat = createSafe('cheatsheet.js', createCheatsheet, CHEATSHEET_STUB);
 pwa.register();         // w trybie dev pomijane automatycznie
 pwa.installPromptUi();  // dyskretny baner „Dodaj do ekranu głównego"
 
@@ -565,6 +575,7 @@ function showMenuScreen(preset) {
 
   inst.setVisible(false);
   inst.setTarget(null);
+  cheat.setVisible(false);
 
   pwa.keepAwake(false);                     // bateria może odetchnąć
   if (aktualizacjaCzeka) pwa.applyUpdate(); // bezpieczny moment na podmianę wersji
@@ -678,6 +689,8 @@ function startFlight(selection) {
 
   inst.setTarget(to);   // kurs podejścia moduł wyliczy sam (i tak nadpisze go approach.js)
   inst.setVisible(true);
+  cheat.setAircraft(aircraftSpec);
+  cheat.setVisible(true);
 
   /* --- stan lotu --- */
   gameState = 'flying';
@@ -720,6 +733,7 @@ function pauseGame() {
   ui.showPause(true);
   audio.suspend();       // dłuższa pauza nie musi zużywać baterii
   inst.setVisible(false); // ukrycie zatrzymuje też przeliczanie przyrządów
+  cheat.setVisible(false);
 }
 
 function resumeGame() {
@@ -729,6 +743,7 @@ function resumeGame() {
   input.setEnabled(true);
   audio.resume();
   inst.setVisible(true);
+  cheat.setVisible(true);
 }
 
 /* ================================================================== */
@@ -1045,6 +1060,7 @@ function finishWithCrash(reason, extraRows = []) {
   input.setEnabled(false);
   input.showTouchUI(false);
   inst.setVisible(false); // modal wyniku przykrywa ekran — przyrządy milkną
+  cheat.setVisible(false);
 
   ui.showResult({
     success: false,
