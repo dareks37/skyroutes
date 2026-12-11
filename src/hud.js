@@ -248,6 +248,20 @@ const RA_CSS = `
 .hud2-terrain i { font-style: normal; color: #4cc2ff; }
 .hud2-terrain.hud2-high { opacity: 0.95; }
 .hud2-terrain.hud2-high i { color: #ffd24c; }
+
+/* Hamulec postojowy. Zwykłe hamowanie zapala flagę na zielono (reguła .flag.on
+   ze style.css); postojowy musi się wyróżniać mocniej, bo to on potrafi
+   zatrzymać gracza na starcie bez żadnej widocznej przyczyny. */
+.flag.hud2-park.on {
+  color: #ffd24c;
+  border-color: #ffd24c;
+  background: rgba(255, 210, 76, 0.12);
+  font-weight: 700;
+}
+
+/* Wiatr boczny powyżej progu — ostrzeżenie przy lądowaniu. */
+.hud2-cross-warn { color: #ffd24c; opacity: 1; }
+.hud2-cross-bad { color: #ff5c5c; opacity: 1; }
 `;
 
 /** Wstrzykuje arkusz stylów (raz na stronę) i buduje blok odczytu RA. */
@@ -315,6 +329,9 @@ export function createHUD() {
     flagFlaps: el('flagFlaps'),
     flagStall: el('flagStall'),
     flagBrake: el('flagBrake'),
+    windBox: el('windBox'),
+    windVal: el('windVal'),
+    windCross: el('windCross'),
     minimap: el('minimap'),
     navTo: el('navTo'),
     navDist: el('navDist'),
@@ -351,7 +368,7 @@ export function createHUD() {
   let messageVisible = false;
 
   // Pamięć ostatnich wartości — mniej zbędnych zapisów do DOM.
-  const last = { thrPct: -1, stripOffset: NaN };
+  const last = { thrPct: -1, stripOffset: NaN, brakeLabel: '', windShown: null, crossCls: '' };
 
   /* ---------- aktualizacja busoli ---------- */
   function updateCompass(headingDeg) {
@@ -421,6 +438,59 @@ export function createHUD() {
     }
   }
 
+  /* ---------- wiatr ---------- */
+
+  const CROSSWIND_WARN_KT = 12; // powyżej tej składowej bocznej robi się żółto
+  const CROSSWIND_BAD_KT = 20;  // powyżej — czerwono (na granicy możliwości)
+
+  /**
+   * Odczyt wiatru: kierunek (skąd wieje), siła i składowa boczna.
+   * Przy lądowaniu to najważniejsza liczba na ekranie — decyduje o poprawce
+   * na znoszenie i o tym, czy w ogóle da się trafić w oś pasa.
+   *
+   * @param {object} data  hudData z main.js
+   */
+  function updateWind(data) {
+    if (!nodes.windBox) return;
+
+    const kts = Number(data.windKts);
+    const dir = Number(data.windDirDeg);
+    const cross = Number(data.crosswindKts);
+    const head = Number(data.headwindKts);
+    const known = isFinite(kts) && isFinite(dir);
+
+    // Bez modułu pogody (albo przy kompletnej ciszy) blok po prostu znika.
+    const shown = known && kts >= 0.5;
+    if (shown !== last.windShown) {
+      last.windShown = shown;
+      nodes.windBox.classList.toggle('hidden', !shown);
+    }
+    if (!shown) return;
+
+    setText(nodes.windVal, `${String(Math.round(norm360(dir))).padStart(3, '0')}° / ${Math.round(kts)}`);
+
+    if (!nodes.windCross) return;
+
+    // „BOCZNY 7 kt Z PRAWEJ" — znak dodatni = wiatr znosi w prawo.
+    // Przy wietrze niemal czołowym/tylnym składowa boczna jest nieistotna,
+    // więc pokazujemy wtedy czołowy/tylny — to on zmienia długość dobiegu.
+    const ca = Math.abs(cross);
+    let text;
+    if (ca < 1 && isFinite(head)) {
+      text = head >= 0 ? `CZOŁOWY ${Math.round(head)} kt` : `TYLNY ${Math.round(-head)} kt`;
+    } else {
+      text = `BOCZNY ${Math.round(ca)} kt Z ${cross >= 0 ? 'PRAWEJ' : 'LEWEJ'}`;
+    }
+    setText(nodes.windCross, text);
+
+    const cls = ca >= CROSSWIND_BAD_KT ? 'hud2-cross-bad' : ca >= CROSSWIND_WARN_KT ? 'hud2-cross-warn' : '';
+    if (cls !== last.crossCls) {
+      nodes.windCross.classList.remove('hud2-cross-warn', 'hud2-cross-bad');
+      if (cls) nodes.windCross.classList.add(cls);
+      last.crossCls = cls;
+    }
+  }
+
   /* ---------- API ---------- */
 
   function show(visible) {
@@ -468,7 +538,21 @@ export function createHUD() {
     setText(nodes.flagFlaps, `KLAPY ${flaps}`);
     setClass(nodes.flagFlaps, 'on', flaps > 0);
     setClass(nodes.flagStall, 'on', data.stalled);
-    setClass(nodes.flagBrake, 'on', data.brakes);
+
+    // Hamulce: postojowy musi się odróżniać od zwykłego hamowania spacją.
+    // `brakes` jest prawdziwe także przy zaciągniętym postojowym, więc o treści
+    // decyduje `parkingBrake` (pole opcjonalne — bez niego działa jak dawniej).
+    const parking = !!data.parkingBrake;
+    const brakeLabel = parking ? 'HAMULEC POSTOJOWY' : 'HAMULCE';
+    if (brakeLabel !== last.brakeLabel) {
+      last.brakeLabel = brakeLabel;
+      setText(nodes.flagBrake, brakeLabel);
+    }
+    setClass(nodes.flagBrake, 'hud2-park', parking);
+    setClass(nodes.flagBrake, 'on', data.brakes || parking);
+
+    // --- wiatr ---
+    updateWind(data);
 
     // --- nawigacja ---
     setText(nodes.navTo, String(data.destName ?? data.destId ?? '—'));

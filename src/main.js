@@ -268,48 +268,97 @@ const canvas = document.getElementById('scene');
 const isTouchDevice =
   'ontouchstart' in window || (window.navigator && window.navigator.maxTouchPoints > 0);
 
+const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+
 const renderer = new THREE.WebGLRenderer({
   canvas,
-  antialias: !isTouchDevice, // na telefonach wygładzanie kosztuje zbyt dużo
+  /* Wygładzanie krawędzi. Dotąd było wyłączone na KAŻDYM ekranie dotykowym,
+   * a to zły podział: ekran o gęstości >= 1.75 i tak nadpróbkowuje obraz,
+   * natomiast tablet o gęstości 1.0 nie robi tego wcale — i to właśnie na nim
+   * pełzanie krawędzi (horyzont, linia brzegowa, maszty) najbardziej razi.
+   * Decydujemy więc gęstością pikseli, nie rodzajem urządzenia. */
+  antialias: !isTouchDevice || pixelRatio < 1.75,
+  /* Bufor szablonowy nie jest w grze używany ani razu. Bez niego sterownik
+   * może wybrać czysty D24 zamiast D24S8 — mniej przepustowości na telefonie. */
+  stencil: false,
   powerPreference: 'high-performance',
-  /* ŚWIADOMIE WYŁĄCZONE — patrz docs/wpiecie-modulow.md, sekcja „migotanie wody".
+  /* Naprawa migotania wody, część 2 z 2 (część 1 to płaszczyzna bliska niżej).
    *
-   * `logarithmicDepthBuffer: true` zlikwidowałoby migotanie wody całkowicie
-   * (0,013 m rozdzielczości na 20 km zamiast metrów), ale w scenie są materiały
-   * z WŁASNYMI shaderami, które nie zawierają fragmentów `logdepthbuf_*`:
-   *   - `vfxParticles` w vfx.js — ShaderMaterial z `depthTest: true`. Przy
-   *     włączonym logarytmicznym buforze reszta sceny pisze `gl_FragDepth`
-   *     w skali logarytmicznej, a ten shader zostaje przy zwykłym gl_FragCoord.z.
-   *     Skutek: dym spod opon i kurz przy kołowaniu przegrywają test głębokości
-   *     z terenem i ZNIKAJĄ.
-   *   - `skyDome` w world.js — też własny ShaderMaterial, ale ma
-   *     `depthTest: false` i `depthWrite: false`, więc akurat jemu nic nie grozi.
-   * Materiały pogody i efektów oparte na klasach three (Points, Sprite,
-   * LineSegments, Mesh) dostają fragmenty logdepth automatycznie — problem
-   * dotyczy wyłącznie tego jednego shadera w vfx.js, którego nie wolno mi ruszać.
-   * Zamiast tego podniesiona jest płaszczyzna bliska (patrz niżej).
+   * Bufor logarytmiczny daje ~0,013 m rozdzielczości na 20 km NIEZALEŻNIE od
+   * płaszczyzny bliskiej (zwykły bufor przy near = 12 m ma tam 1,99 m), więc
+   * tafla wody i brzeg przestają konkurować o tę samą wartość głębokości.
+   *
+   * WŁĄCZONE DOPIERO PO SPRAWDZENIU własnych shaderów — materiał bez fragmentów
+   * `logdepthbuf_*` liczy zwykłe `gl_FragCoord.z` i przegrywa test głębokości
+   * z resztą sceny, która pisze `gl_FragDepth` w skali logarytmicznej:
+   *   - `skyDome` (world.js) — własny ShaderMaterial, ale `depthTest: false`
+   *     i `depthWrite: false`, więc bufor głębokości go w ogóle nie dotyczy;
+   *   - `vfxParticles` (vfx.js) — własny ShaderMaterial z `depthTest: true`;
+   *     ma komplet `logdepthbuf_pars_vertex` / `_vertex` / `_pars_fragment` /
+   *     `_fragment` (vfx.js ~402-436). Bez nich dym spod opon i kurz przy
+   *     kołowaniu znikały całkowicie — to był jedyny materiał, który mógł
+   *     tę zmianę zepsuć;
+   *   - reszta sceny (Mesh, Points, Sprite, LineSegments, InstancedMesh
+   *     w world.js, weather.js, approach.js) stoi na materiałach three,
+   *     które dostają te fragmenty automatycznie.
+   *
+   * Koszt: zapis `gl_FragDepth` wyłącza na GPU wczesny test głębokości.
+   * W tej scenie nadrysowanie jest małe (niebo bez testu głębokości idzie
+   * jako pierwsze, teren to jeden nieprzezroczysty mesh), więc strata jest
+   * niewielka. Gdyby na słabszym telefonie było widać spadek płynności,
+   * wystarczy zmienić tę flagę na `!isTouchDevice` — płaszczyzny bliskie
+   * 6/12 m i tak załatwiają większość migotania same.
    */
-  logarithmicDepthBuffer: false,
+  logarithmicDepthBuffer: true,
 });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setPixelRatio(pixelRatio);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
 
-/* Płaszczyzna bliska 6 m (dawniej 1 m) — naprawa migotania tafli wody.
+/* ------------------------------------------------------------------ */
+/*  PŁASZCZYZNA BLISKA — teraz ZALEŻNA OD TRYBU KAMERY                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Rozdzielczość bufora głębokości na dystansie z to w przybliżeniu
+ *   dz = z^2 / near * 2^-bity,
+ * czyli zysk jest WPROST PROPORCJONALNY do `near`. Przy pierwotnym near = 1 m
+ * i buforze 24-bitowym na 10 km nierozróżnialne były powierzchnie bliższe sobie
+ * niż 5,96 m — stąd migotanie styku wody z terenem i nawierzchni lotnisk.
  *
- * Rozdzielczość 24-bitowego bufora głębokości rośnie liniowo z `near`:
- * na 20 km było 23,8 m, teraz jest 3,97 m; na 10 km 5,96 m -> 0,99 m.
- * Brzeg i tafla (SEA_LEVEL = 0) przestają wpadać w tę samą szufladkę.
+ * Poprzednia poprawka podniosła near globalnie do 6 m, ograniczona najciaśniejszym
+ * trybem (KOKPIT: kamera siedzi na poszyciu dzioba, ziemia wchodzi w kadr już
+ * na 6,2 m). Ale ten limit obowiązuje TYLKO w kokpicie — w pozostałych trybach
+ * kamera jest kilkadziesiąt metrów od czegokolwiek, więc trzymanie ich na 6 m
+ * oddaje za darmo połowę precyzji. Stąd near dobierana per tryb:
  *
- * Dlaczego akurat 6 m — ograniczeniem jest tryb KOKPIT (cameraRig.js stawia
- * kamerę na skórze kadłuba, w nosie). Zmierzone promieniami przez całe pole
- * widzenia (FOV 70°, 16:9): ziemia wchodzi w kadr dopiero na 6,20 m (B737,
- * zniżanie -12°) i 6,65 m (-8°); bezpieczny sufit to 7 m. Geometria samolotu
- * obcięta w kokpicie rośnie z 19,15 % kadru (near = 1) do 19,18 % (near = 6) —
- * czyli praktycznie o nic, bo kamera i tak siedzi na poszyciu nosa.
+ *   chase / orbit / menu : najbliższa widoczna geometria to ziemia przy dolnej
+ *       krawędzi kadru podczas lądowania B737 — 25 m (kamera 14 m n.p. pasa,
+ *       dolny brzeg kadru 34° pod poziomem: 14 / sin 34° = 25,0 m).
+ *       Orbita: 15,4 m n.p. gruntu, dolny brzeg 34,7° -> 27,1 m.
+ *       Bierzemy 12 m — zapas ponad dwukrotny.
+ *   tower : kamera stoi w kabinie wieży; podsufitka (spód dachu, y = 68,5 m
+ *       przy kamerze na 65 m) wchodzi w kadr na ok. 7,5 m. Zostaje 6 m.
+ *   cockpit : bez zmian, 6 m. Wody w tym trybie nie ratuje bufor, tylko
+ *       wygaszanie tafli przy brzegu w shaderze (world.js).
+ *
+ * Zmiana `near` przelicza macierz rzutowania, więc robimy to WYŁĄCZNIE przy
+ * faktycznej zmianie trybu — nie co klatkę.
  */
-const camera = new THREE.PerspectiveCamera(60, 1, 6, 70000);
+const NEAR_TIGHT = 6;    // kokpit i wieża — ciasna geometria tuż przy kamerze
+const NEAR_DEFAULT = 12; // chase / orbit / menu
+const NEAR_BY_MODE = { cockpit: NEAR_TIGHT, tower: NEAR_TIGHT };
+
+const camera = new THREE.PerspectiveCamera(60, 1, NEAR_DEFAULT, 70000);
+
+/** Ustawia płaszczyznę bliską właściwą dla trybu kamery. */
+function applyNearPlane(modeId) {
+  const want = NEAR_BY_MODE[modeId] || NEAR_DEFAULT;
+  if (camera.near === want) return;
+  camera.near = want;
+  camera.updateProjectionMatrix();
+}
 
 function resize() {
   const w = window.innerWidth;
@@ -327,7 +376,9 @@ window.addEventListener('orientationchange', () => {
 });
 resize();
 
-const world = createWorld(scene);
+/* Tryb oszczędny wody na urządzeniach dotykowych — 3 oktawy fali zamiast 5.
+   Drugi argument jest opcjonalny, createWorld(scene) nadal działa jak dawniej. */
+const world = createWorld(scene, { quality: isTouchDevice ? 'low' : 'high' });
 
 /* Pogoda jest NAKŁADKĄ na gotowy świat — `createWeather` przeszukuje scenę
    jeden raz, w momencie utworzenia, więc MUSI stać po `createWorld`. */
@@ -583,6 +634,21 @@ function startFlight(selection) {
   /* --- świat, kamera, sterowanie --- */
   world.setDestination(to.id);
 
+  /* --- asystent podejścia: próg wybierany automatycznie (bliższy samolotowi) --- */
+  approach.setTarget(to);
+  approach.setVisible(approachVisible);
+  approach.setGatesVisible(approachGates);
+  approachStats.samples = 0;
+  approachStats.stable = 0;
+  approachStats.maxVert = 0;
+  approachStats.maxLat = 0;
+  approachStats.lastGlide = NaN;
+
+  /* --- pogoda: preset z menu + wiatr losowany deterministycznie dla tego lotu ---
+     Ten sam lot = ten sam wiatr, także przy „Powtórz lot". */
+  weather.setPreset(weatherId);
+  weather.randomWind(hashSeed(`${aircraftSpec.id}|${from.id}|${to.id}|${weatherId}`));
+
   rig.setTarget(model.group, spec);
   const tower = airportPoint(from, -230, from.runwayWidth / 2 + 330);
   rig.setTowerPosition(new THREE.Vector3(tower.x, from.elevation + 65, tower.z));
@@ -594,8 +660,17 @@ function startFlight(selection) {
   input.showTouchUI(input.isTouch);
   input.setThrottle(0);
 
+  /* --- tryb „aplikacji": pełny ekran, poziom, ekran nie gaśnie ---
+     Wolno tu, bo jesteśmy w obrębie gestu gracza (klik „ROZPOCZNIJ LOT").
+     Obie funkcje same łapią wyjątki i nigdy nie wywracają startu lotu. */
+  pwa.enterFullscreen();
+  pwa.keepAwake(true);
+
   hud.show(true);
   hud.setTimewarp(1);
+
+  inst.setTarget(to);   // kurs podejścia moduł wyliczy sam (i tak nadpisze go approach.js)
+  inst.setVisible(true);
 
   /* --- stan lotu --- */
   gameState = 'flying';
@@ -627,6 +702,7 @@ function nextFlight() {
     aircraftId: config ? config.aircraftId : undefined,
     fromId: prevTo,
     toId: next.id,
+    weatherId: config ? config.weatherId : undefined,
   });
 }
 
@@ -635,7 +711,8 @@ function pauseGame() {
   gameState = 'paused';
   input.setEnabled(false);
   ui.showPause(true);
-  audio.suspend(); // dłuższa pauza nie musi zużywać baterii
+  audio.suspend();       // dłuższa pauza nie musi zużywać baterii
+  inst.setVisible(false); // ukrycie zatrzymuje też przeliczanie przyrządów
 }
 
 function resumeGame() {
@@ -644,6 +721,7 @@ function resumeGame() {
   ui.showPause(false);
   input.setEnabled(true);
   audio.resume();
+  inst.setVisible(true);
 }
 
 /* ================================================================== */
@@ -690,6 +768,45 @@ function timewarpAllowed() {
   return distanceToAirport(toAirport, flight.position.x, flight.position.z) >= TIMEWARP_MIN_DIST;
 }
 
+/* ---------------- wybór pogody w menu ---------------- */
+
+/*
+ * Decyzja: znacznik `#weatherPicker` siedzi w index.html (obok pozostałych
+ * pickerów, klasy `.picker.small` i `.card` ze style.css), a kafelki renderuje
+ * main.js. Wariant alternatywny — zbudowanie całej sekcji dynamicznie z JS —
+ * wymagałby wstrzykiwania nagłówka i kontenera w cudzy panel i pilnowania
+ * kolejności względem `#startBtn`. Tak jest prościej i czytelniej, a ui.js
+ * (którego nie wolno mi ruszać) o tym elemencie nie wie i go nie nadpisuje.
+ */
+const weatherPicker = document.getElementById('weatherPicker');
+
+function renderWeatherPicker() {
+  if (!weatherPicker) return;
+  const list = Array.isArray(WEATHER_PRESET_LIST) ? WEATHER_PRESET_LIST : [];
+  weatherPicker.innerHTML = list
+    .map(
+      (w) =>
+        `<button type="button" class="card${w.id === weatherId ? ' sel' : ''}" ` +
+        `data-id="${String(w.id).replace(/"/g, '&quot;')}"><b>${String(w.label)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')}</b></button>`
+    )
+    .join('');
+}
+
+if (weatherPicker) {
+  weatherPicker.addEventListener('click', (e) => {
+    const card = e.target.closest ? e.target.closest('.card') : null;
+    if (!card || !weatherPicker.contains(card)) return;
+    const id = card.dataset.id;
+    if (!id || id === weatherId) return;
+    weatherId = id;
+    renderWeatherPicker();
+    // Podgląd od razu w menu — gracz widzi wybraną porę dnia na orbicie kamery.
+    weather.setPreset(weatherId);
+  });
+}
+
 /* ---------------- wyciszenie dźwięku (przycisk + klawisz M) ---------------- */
 
 const muteBtn = document.getElementById('muteBtn');
@@ -720,12 +837,36 @@ if (muteBtn) {
   });
 }
 
-// input.js nie zna klawisza M (nieznane kody tylko odkłada do zbioru `keys`),
-// więc nasłuch własny — bez ryzyka kolizji.
+// input.js nie zna klawiszy M, B ani I (nieznane kody tylko odkłada do zbioru
+// `keys` i nic z nimi nie robi), więc nasłuch własny — bez ryzyka kolizji.
 window.addEventListener('keydown', (e) => {
-  if (e.repeat || e.code !== 'KeyM') return;
+  if (e.repeat) return;
   if (e.target instanceof HTMLElement && e.target.closest('input, textarea')) return;
-  toggleMute();
+
+  if (e.code === 'KeyM') {
+    toggleMute();
+    return;
+  }
+
+  if (gameState !== 'flying') return;
+
+  if (e.code === 'KeyB') {
+    approachGates = !approachGates;
+    approach.setGatesVisible(approachGates);
+    hud.message(
+      approachGates ? 'BRAMKI PODEJŚCIA: WŁĄCZONE' : 'BRAMKI PODEJŚCIA: WYŁĄCZONE',
+      'info',
+      1800
+    );
+  } else if (e.code === 'KeyI') {
+    approachVisible = !approachVisible;
+    approach.setVisible(approachVisible);
+    hud.message(
+      approachVisible ? 'WSKAŹNIK ILS: WŁĄCZONY' : 'WSKAŹNIK ILS: WYŁĄCZONY',
+      'info',
+      1800
+    );
+  }
 });
 
 refreshAudioUI();
@@ -792,10 +933,31 @@ function updateTerrainWarning(distToDest) {
   }
 }
 
-function updateHints(distToDest) {
+/**
+ * @param {number} distToDest  odległość do lotniska docelowego [m]
+ * @param {object|null} appr   stan z approach.js (ten sam obiekt co klatkę)
+ */
+function updateHints(distToDest, appr) {
   if (!flight || flight.crashed) return;
 
   updateTerrainWarning(distToDest);
+
+  /* --- podpowiedzi z asystenta podejścia (ILS) --- */
+  if (appr && appr.active && appr.distanceToThreshold < 8000) {
+    if (!appr.onGlideslope && appr.verticalDeviation > 120) {
+      hintRepeat('gs-high', 'ZA WYSOKO NA ŚCIEŻCE — zmniejsz ciąg', 'warn', 2200);
+    } else if (!appr.onGlideslope && appr.verticalDeviation < -120) {
+      hintRepeat('gs-low', 'ZA NISKO — dodaj ciągu', 'bad', 2200);
+    }
+    if (!appr.onLocalizer) {
+      hintRepeat(
+        'loc',
+        appr.lateralDeviation > 0 ? 'ZEJDŹ W LEWO DO OSI PASA' : 'ZEJDŹ W PRAWO DO OSI PASA',
+        'warn',
+        2400
+      );
+    }
+  }
 
   // Gracz dodał ciągu, a maszyna stoi — prawie na pewno nie wie o postojowym.
   if (flight.parkingBrake && flight.throttle > 0.5 && flight.speed < 1) {
@@ -868,12 +1030,14 @@ function computePhase(distToDest) {
 function finishWithCrash(reason, extraRows = []) {
   if (flight) flight.crashed = true;
   audio.event('crash');
+  pwa.vibrate([90, 60, 160, 60, 240]); // długi, nieprzyjemny wstrząs
   gameState = 'result';
   pendingLanding = null;
   timewarp = 1;
   hud.setTimewarp(1);
   input.setEnabled(false);
   input.showTouchUI(false);
+  inst.setVisible(false); // modal wyniku przykrywa ekran — przyrządy milkną
 
   ui.showResult({
     success: false,
@@ -890,6 +1054,7 @@ function finishWithFailure(title, reason, extraRows = []) {
   hud.setTimewarp(1);
   input.setEnabled(false);
   input.showTouchUI(false);
+  inst.setVisible(false);
 
   ui.showResult({
     success: false,
@@ -910,9 +1075,12 @@ function handleTouchdown() {
   // wstrząs kamery proporcjonalny do twardości przyziemienia
   rig.shake(clamp(vs / Math.max(1, perf.maxLandingVs), 0.15, 3) * 1.4);
 
-  // ta sama skala twardości zasila dźwięk przyziemienia (0 = muśnięcie, 1 = granica podwozia)
+  // ta sama skala twardości zasila dźwięk, dym spod opon i wibrację telefonu
+  // (0 = muśnięcie, 1 = na granicy wytrzymałości podwozia)
   const hardness = clamp(vs / Math.max(1, perf.maxLandingVs), 0, 1);
   audio.touchdown(hardness);
+  vfx.touchdown(hardness, td.position);
+  pwa.haptics.touchdown(hardness);
 
   const px = td.position.x;
   const pz = td.position.z;
@@ -1067,6 +1235,29 @@ function finishLanding() {
   }
 
   rows.push({ label: 'Zużyta długość pasa', value: `${Math.round(rollout)} m` });
+
+  /* --- jak stabilne było podejście (dane z approach.js) --- */
+  if (approachStats.samples > 0) {
+    const stablePct = Math.round((approachStats.stable / approachStats.samples) * 100);
+    const stableBad = stablePct < 50;
+    if (stableBad) score -= 10;
+    rows.push({ label: 'Podejście w tolerancji ILS', value: `${stablePct}%`, bad: stableBad });
+    rows.push({
+      label: 'Największe odchylenie od ścieżki',
+      value: `${Math.round(approachStats.maxVert)} m`,
+    });
+  }
+
+  /* --- z czym gracz walczył: wiatr boczny na progu (10 m nad pasem) --- */
+  const cwLand = weather.getCrosswindFor(toAirport.heading, 10);
+  const cwKts = Math.abs(cwLand.crosswind * MS_TO_KTS);
+  if (cwKts >= 1) {
+    rows.push({
+      label: 'Wiatr boczny przy lądowaniu',
+      value: `${cwKts.toFixed(0)} kt z ${cwLand.crosswind >= 0 ? 'prawej' : 'lewej'}`,
+    });
+  }
+
   rows.push({ label: 'Czas lotu', value: formatTime(flightTime) });
 
   const perfect = !vsBad && !spdBad && !devBad && L.onRunway && bankAbs <= 10;
@@ -1082,6 +1273,7 @@ function finishLanding() {
   hud.setTimewarp(1);
   input.setEnabled(false);
   input.showTouchUI(false);
+  inst.setVisible(false);
 
   ui.showResult({
     success: true,
@@ -1141,6 +1333,28 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) lastFrame = performance.now();
 });
 
+/*
+ * KOLEJNOŚĆ W KLATCE — jest krytyczna, nie zmieniać bez przeczytania powodów.
+ *
+ *   1. input.update          — świeże wychylenia sterów
+ *   2. handleActions         — akcje dyskretne (pauza, podwozie, klapy, kamera)
+ *   3. fizyka w podkrokach   + WIATR dokładany w każdym podkroku
+ *   4. synchronizacja modelu 3D z pozycją z fizyki
+ *   5. animacja podwozia, błysk beacona
+ *   6. kamera (rig.update / orbita menu) + płaszczyzna bliska per tryb
+ *   7. audio.update          — PO (6), bo czyta rig.modeId; karmione dtReal
+ *   8. vfx.update            — PO (4) i (6): czyta macierz świata samolotu
+ *                              i obraca wstęgi do AKTUALNEJ pozycji kamery
+ *   9. world.update          — strumieniowanie roślinności wokół kamery z (6)
+ *  10. weather.update        — PO (9): world ustawia pozycję kopuły nieba
+ *                              i krycie wody, pogoda jest właścicielem barw
+ *  11. vfx.setNight          — PO (10), bo czyta weather.nightFactor
+ *  12. approach.update       — PO (4); zwracany stan zasila (13), (14) i (15)
+ *  13. logika lotu + podpowiedzi (korzystają ze stanu podejścia)
+ *  14. hud.update
+ *  15. inst.update           — PO (14), zgodnie z kontraktem instruments.js
+ *  16. renderer.render
+ */
 function frame(now) {
   requestAnimationFrame(frame);
 
@@ -1161,6 +1375,20 @@ function frame(now) {
     for (let i = 0; i < steps; i++) {
       const res = flight.update(step, input.controls);
       flightTime += step;
+
+      /* WIATR: znoszenie przez masę powietrza. physics.js liczy ruch WZGLĘDEM
+         powietrza i nic o wietrze nie wie, więc wystarczy dosunąć samolot razem
+         z nim. Robimy to w podkroku, żeby znoszenie było całkowane tak samo
+         dokładnie jak reszta ruchu. Na ziemi koła trzymają nawierzchnię —
+         wtedy wiatru nie dokładamy.
+         Uwaga: getWindAt() zwraca WSPÓŁDZIELONY obiekt, więc czytamy pola
+         natychmiast i nie przechowujemy referencji. */
+      if (!flight.onGround) {
+        const w = weather.getWindAt(flight.altitudeAGL);
+        flight.position.x += w.x * step;
+        flight.position.z += w.z * step;
+      }
+
       if (res && res.touchedDown) {
         handleTouchdown();
         break;
@@ -1182,8 +1410,13 @@ function frame(now) {
   updateBeacon();
 
   /* --- kamera --- */
-  if (gameState === 'menu' || !flight) updateMenuCamera(dtReal);
-  else rig.update(dtReal, flight);
+  if (gameState === 'menu' || !flight) {
+    updateMenuCamera(dtReal);
+    applyNearPlane('menu');
+  } else {
+    rig.update(dtReal, flight);
+    applyNearPlane(rig.modeId);
+  }
 
   /* --- dźwięk: PO rig.update, bo czytamy rig.modeId (kokpit = inny miks) ---
      karmimy dtReal, nie dtSim — dźwięk płynie w czasie rzeczywistym,
@@ -1198,16 +1431,47 @@ function frame(now) {
         : Infinity,
   });
 
+  /* --- efekty wizualne: PO synchronizacji pozycji modelu (moduł czyta macierz
+     świata samolotu) i PO rig.update (wstęgi obracane do aktualnej kamery).
+     dtReal, bo efekty mają płynąć w tempie obrazu; w pauzie zamarzają. --- */
+  vfx.update(gameState === 'paused' ? 0 : dtReal, flight, camera);
+
   /* --- świat: w pauzie stoi, poza lotem płynie zwykłym tempem --- */
   const dtWorld = gameState === 'flying' ? dtSim : gameState === 'paused' ? 0 : dtReal;
   elapsedSim += dtWorld;
   world.update(dtWorld, flight ? flight.position : null, camera, elapsedSim);
+
+  /* --- pogoda: MUSI iść PO world.update. world.update ustawia pozycję kopuły
+     nieba (pogoda dokłada do niej gwiazdy) oraz co klatkę przepisuje krycie
+     wody i macierze chmur; pogoda jest właścicielem ich BARW. --- */
+  weather.update(dtWorld, camera, flight, elapsedSim);
+
+  // Reflektory lądowania i halo świateł zapalają się po zmierzchu.
+  // Wywołanie jest tanie (przypisanie flagi), więc może być co klatkę.
+  vfx.setNight(weather.nightFactor > 0.5);
 
   /* --- stan gry i HUD --- */
   if (flight) {
     const dx = toAirport.x - flight.position.x;
     const dz = toAirport.z - flight.position.z;
     const distToDest = Math.hypot(dx, dz);
+
+    /* Asystent podejścia. Czasem RZECZYWISTYM (dtReal) — animacje belek ILS
+       mają płynąć normalnie także przy przyspieszeniu czasu.
+       update() zwraca TEN SAM obiekt co klatkę: odczytujemy od razu. */
+    const appr = approach.update(dtReal, gameState === 'flying' ? flight : null);
+
+    if (appr && appr.active) {
+      approachStats.samples++;
+      if (appr.onLocalizer && appr.onGlideslope) approachStats.stable++;
+      if (appr.distanceToThreshold < 8000) {
+        const av = Math.abs(appr.verticalDeviation);
+        const al = Math.abs(appr.lateralDeviation);
+        if (av > approachStats.maxVert) approachStats.maxVert = av;
+        if (al > approachStats.maxLat) approachStats.maxLat = al;
+        approachStats.lastGlide = appr.glideAngle;
+      }
+    }
 
     if (gameState === 'flying') {
       // dobieg: lądowanie liczy się dopiero po wyhamowaniu
@@ -1231,7 +1495,7 @@ function frame(now) {
       if (flight.brakes && !prevBrakes) audio.event('brake-on');
       prevBrakes = flight.brakes;
 
-      updateHints(distToDest);
+      updateHints(distToDest, appr);
     }
 
     phase = computePhase(distToDest);
@@ -1258,7 +1522,33 @@ function frame(now) {
     hudData.planeX = flight.position.x;
     hudData.planeZ = flight.position.z;
 
+    /* --- wiatr względem kursu samolotu (getWindAt / getCrosswindFor zwracają
+       WSPÓŁDZIELONE obiekty — czytamy pola od razu, bez trzymania referencji) --- */
+    const windNow = weather.getWindAt(flight.altitudeAGL);
+    const windKts = windNow.speed * MS_TO_KTS;
+    const cw = weather.getCrosswindFor(flight.headingDeg, flight.altitudeAGL);
+    hudData.windDirDeg = weather.windDirectionDeg;
+    hudData.windKts = windKts;
+    hudData.headwindKts = cw.headwind * MS_TO_KTS;
+    hudData.crosswindKts = cw.crosswind * MS_TO_KTS;
+    hudData.visibilityM = weather.visibility;
+    hudData.weatherLabel = weather.presetLabel;
+    hudData.nightFactor = weather.nightFactor;
+
     hud.update(hudData);
+
+    /* --- przyrządy: PO hud.update. dtWorld, a nie dtReal — w pauzie wynosi 0,
+       więc wskazania zamierają, a przy ×2/×4 wygładzanie nadąża za fizyką.
+       `approachState` sprawia, że HSI i wskaźnik ILS pokazują TEN SAM próg. --- */
+    instInfo.destName = toAirport.name;
+    instInfo.distanceM = distToDest;
+    instInfo.bearingDeg = hudData.bearingDeg;
+    instInfo.windDirDeg = weather.windDirectionDeg;
+    instInfo.windSpeedMs = weather.windSpeedMs;
+    // Kurs progu jest ustawiany już w approach.setTarget(), więc obiekt jest
+    // użyteczny także przed wejściem w stożek podejścia (`active === false`).
+    instInfo.approachState = appr || null;
+    inst.update(dtWorld, flight, instInfo);
   }
 
   renderer.render(scene, camera);
@@ -1287,4 +1577,9 @@ window.skyRoutes = {
   },
   setThrottle: (v) => input.setThrottle(v),
   audio,
+  weather,
+  approach,
+  vfx,
+  inst,
+  pwa,
 };

@@ -3,9 +3,24 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#0a1626" />
+  <!-- ujednolicone z manifestem i ze zmienną --bg ze style.css -->
+  <meta name="theme-color" content="#07101d" />
   <title>Sky Routes — symulator lotu 3D</title>
   <link rel="stylesheet" href="/src/style.css" />
+
+  <!-- ============ PWA ============ -->
+  <link rel="manifest" href="/manifest.webmanifest" />
+
+  <!-- ikony: SVG dla przeglądarek, PNG jako zapas, osobny wpis dla iOS -->
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon-180.png" />
+
+  <!-- iOS czyta wyłącznie te metatagi, manifest w tych sprawach ignoruje -->
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Sky Routes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="mobile-web-app-capable" content="yes" />
 </head>
 <body>
   <canvas id="scene"></canvas>
@@ -38,6 +53,11 @@
       <h2>3. Lotnisko docelowe</h2>
       <div id="toPicker" class="picker small"></div>
 
+      <!-- Kafelki buduje main.js z WEATHER_PRESET_LIST (weather.js).
+           Nie idzie to przez ui.js, bo tamten plik należy do innego modułu. -->
+      <h2>4. Pogoda i pora dnia</h2>
+      <div id="weatherPicker" class="picker small"></div>
+
       <button id="startBtn" class="primary">ROZPOCZNIJ LOT</button>
 
       <details class="help">
@@ -52,6 +72,9 @@
           <div><b>F</b><span>klapy</span></div>
           <div><b>C</b><span>zmiana kamery</span></div>
           <div><b>T</b><span>przyspieszenie czasu</span></div>
+          <div><b>I</b><span>wskaźnik ILS</span></div>
+          <div><b>B</b><span>bramki ścieżki podejścia</span></div>
+          <div><b>M</b><span>wyciszenie dźwięku</span></div>
           <div><b>Esc / P</b><span>pauza</span></div>
         </div>
         <p class="hint">Na telefonie: lewy drążek = ster, prawy suwak = ciąg, przyciski po bokach.</p>
@@ -75,6 +98,12 @@
     <div class="hud-left">
       <div class="gauge"><label>CIĄG</label><div class="bar"><i id="thrBar"></i></div><b id="thrVal">0%</b></div>
       <div class="gauge"><label>V/S</label><b id="vsVal">0</b><small>ft/min</small></div>
+      <!-- Wiatr z weather.js: kierunek/siła oraz składowa boczna (do lądowania).
+           Zawartość wypełnia hud.js; klasa `hidden` znika, gdy wiatr jest znany. -->
+      <div class="gauge hidden" id="windBox">
+        <label>WIATR</label><b id="windVal">—</b><small>kt</small>
+        <div id="windCross" style="font-size:9.5px; letter-spacing:1px; opacity:.72; margin-top:2px;">—</div>
+      </div>
       <div class="flags">
         <span id="flagGear" class="flag">PODWOZIE</span>
         <span id="flagFlaps" class="flag">KLAPY 0</span>

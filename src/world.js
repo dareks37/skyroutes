@@ -483,6 +483,14 @@ function groundPlane(width, length) {
 /*  1. NIEBO                                                           */
 /* ------------------------------------------------------------------ */
 
+/**
+ * UWAGA DLA EDYTUJĄCYCH SHADERY W TYM PLIKU:
+ * kod GLSL (tu i w buildWater) MUSI być czystym ASCII. GLSL ES 1.00 ogranicza
+ * zbiór znaków źródła i część sterowników mobilnych odrzuca shader z polskimi
+ * literami nawet w komentarzach. Wyjaśnienia trzymamy w komentarzach JS obok.
+ * Drugi nawyk: `smoothstep(a, b, x)` wymaga a < b — przy a >= b wynik jest
+ * wg specyfikacji NIEOKREŚLONY (na desktopie działa, na telefonie bywa, że nie).
+ */
 function buildSky() {
   const material = new THREE.ShaderMaterial({
     uniforms: {
@@ -507,8 +515,7 @@ function buildSky() {
       void main() {
         float h = clamp(vDir.y, 0.0, 1.0);
         vec3 col = mix(horizonColor, topColor, pow(h, exponent));
-        // delikatne przyciemnienie tuż pod linią horyzontu — bez tego dolna
-        // półkula kopuły jest idealnie jednolita i „podkleja się" pod teren
+        // dim slightly below the horizon line
         col *= 1.0 - 0.10 * (1.0 - smoothstep(-0.22, 0.0, vDir.y));
         gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>
@@ -686,12 +693,11 @@ function buildWater(seaDepthTex, n, lowQuality) {
         uniform vec3 uFoam;
         uniform vec2 uWaveFade;
 
-        // Jedna fala kierunkowa. Zwraca wkład do gradientu wysokości,
-        // czyli d(h)/d(x,z) = A * k * kier * cos(faza). Amplitudy nie
-        // przesuwają wierzchołków — interesuje nas wyłącznie normalna.
+        // one directional wave; returns its contribution to the height
+        // gradient d(h)/d(x,z); w = sqrt(g*k) is the gravity wave dispersion
         vec2 waveGrad( vec2 p, vec2 dir, float len, float steep, float t ) {
           float k = 6.2831853 / len;
-          float w = sqrt( 9.81 * k );           // dyspersja fal grawitacyjnych
+          float w = sqrt( 9.81 * k );
           return dir * ( steep * cos( dot( p, dir * k ) + w * t ) );
         }
       `
@@ -704,9 +710,7 @@ function buildWater(seaDepthTex, n, lowQuality) {
         vec2 wp = vWorldPos.xz;
         float camDist = length( vWorldPos - cameraPosition );
 
-        // Wygaszanie detalu: drobna fala znika pierwsza (inaczej aliasuje),
-        // martwa fala trzyma się aż do granicy widzialności, żeby tafla
-        // w dali nie była idealnie gładką blachą.
+        // ripple fades out first (sub-pixel detail would alias), swell lasts
         float detailFade = 1.0 - smoothstep( uWaveFade.x * 0.25, uWaveFade.x, camDist );
         float swellFade  = 1.0 - smoothstep( uWaveFade.y * 0.3, uWaveFade.y, camDist );
 
@@ -721,8 +725,7 @@ function buildWater(seaDepthTex, n, lowQuality) {
 
         vec3 waterNormal = normalize( vec3( -grad.x, 1.0, -grad.y ) );
 
-        // Mapa głębin. Poza obrysem mapy przyjmujemy „głęboko" — tam zaczyna
-        // się pierścień horyzontu, który i tak schodzi pod poziom morza.
+        // sea depth map; outside the terrain grid assume deep water
         vec2 sg = wp * uSeaUv.x + uSeaUv.y;
         float inside = min( min( sg.x, sg.y ), min( 1.0 - sg.x, 1.0 - sg.y ) );
         float seaDepth = texture2D( uSeaDepth, clamp( sg, 0.0, 1.0 ) ).r * uDepthMax;
@@ -731,11 +734,10 @@ function buildWater(seaDepthTex, n, lowQuality) {
         float shallow = 1.0 - smoothstep( 0.0, uDepthMax * 0.75, seaDepth );
         diffuseColor.rgb = mix( diffuseColor.rgb, uShallow, shallow * 0.7 );
 
-        // SEDNO NAPRAWY MIGOTANIA: tam, gdzie dno zbliża się do tafli,
-        // woda przestaje istnieć, zamiast walczyć z terenem o bufor głębokości.
+        // THE z-fighting fix: fade the sheet out where the seabed meets it
         diffuseColor.a *= smoothstep( 0.0, 3.5, seaDepth );
 
-        // Błysk słońca gaśnie razem z falami — inaczej zostałby biały szum.
+        // sun glitter dies together with the ripples, else it turns to noise
         specularStrength *= 0.35 + 0.65 * detailFade;
       `
       )
@@ -748,17 +750,14 @@ function buildWater(seaDepthTex, n, lowQuality) {
         /* glsl */ `
         #include <opaque_fragment>
 
-        // Fresnel (przybliżenie Schlicka dla n = 1.33): pod kątem woda jest
-        // lustrem nieba, pionowo — własną barwą. To ten jeden efekt odpowiada
-        // za to, że tafla „ma kierunek", a nie jest płaską plamą.
+        // Schlick Fresnel for n = 1.33: mirror at grazing, dark from above
         vec3 viewDir = normalize( cameraPosition - vWorldPos );
         float fres = 0.02 + 0.98 * pow( 1.0 - clamp( dot( waterNormal, viewDir ), 0.0, 1.0 ), 5.0 );
         gl_FragColor.rgb = mix( gl_FragColor.rgb, uSky, fres * 0.78 );
 
-        // Piana na płyciznach — wąski pas pod linią brzegową, modulowany
-        // falą, żeby nie wyglądał jak narysowany cyrklem.
+        // surf line over the shallows, modulated so it is not a plain ring
         float crest = 0.55 + 0.45 * sin( dot( wp, vec2( 0.055, 0.041 ) ) + uTime * 0.9 );
-        float foam = smoothstep( 3.2, 0.8, seaDepth ) * smoothstep( 0.15, 0.9, seaDepth ) * crest;
+        float foam = ( 1.0 - smoothstep( 0.8, 3.2, seaDepth ) ) * smoothstep( 0.15, 0.9, seaDepth ) * crest;
         gl_FragColor.rgb = mix( gl_FragColor.rgb, uFoam, foam * 0.55 );
         gl_FragColor.a = max( gl_FragColor.a, foam * 0.5 );
       `

@@ -166,6 +166,8 @@ export class FlightModel {
     /* ---- odwracacze ciągu ---- */
     /** Faktyczne rozłożenie odwracaczy 0..1. */
     this.reverse = 0;
+    /** Zatrzask polecenia rewersu (histereza progów prędkości). */
+    this._reverseCmd = false;
 
     /** Hamowanie efektywne — suma spacji i hamulca postojowego. Czyta to HUD i audio. */
     this.brakes = false;
@@ -208,6 +210,7 @@ export class FlightModel {
     this._autoSpoilers = false;
     this._prevCtrlSpoilers = 0;
     this.reverse = 0;
+    this._reverseCmd = false;
     this.brakes = true;
     this.parkingBrake = true; // uzbrojony na postoju — zwalnia go pierwsze naciśnięcie spacji
     this._prevCtrlBrakes = false;
@@ -322,11 +325,22 @@ export class FlightModel {
    * „klekotaniu" odwracaczy na granicy progu podczas wytracania prędkości.
    */
   _updateReverse(dt, ctrl) {
-    const deployed = this.reverse > 0.01;
-    const threshold = deployed ? REVERSE_STOW_SPEED : REVERSE_ARM_SPEED;
-    const want = !!ctrl.reverse && this.onGround && this.speed > threshold;
+    const held = !!ctrl.reverse && this.onGround;
 
-    const target = want ? 1 : 0;
+    // Histereza musi być ZATRZASKIEM, a nie testem bieżącego rozłożenia.
+    // Wersja z `this.reverse > 0.01` powodowała, że przy prędkości dokładnie
+    // na progu chowania odwracacze przełączały się co klatkę (zmierzone:
+    // `reverse` skakało 0,72 ↔ 0,96 przy 15,0 m/s) — klapy by furkotały,
+    // a dźwięk terkotał. Tutaj stan zmienia się tylko na progach.
+    if (!held) {
+      this._reverseCmd = false;
+    } else if (this._reverseCmd) {
+      if (this.speed < REVERSE_STOW_SPEED) this._reverseCmd = false;
+    } else if (this.speed > REVERSE_ARM_SPEED) {
+      this._reverseCmd = true;
+    }
+
+    const target = this._reverseCmd ? 1 : 0;
     const rate = target > this.reverse ? 1 / REVERSE_DEPLOY_TIME : 1 / REVERSE_STOW_TIME;
     this.reverse = clamp(this.reverse + clamp(target - this.reverse, -rate * dt, rate * dt), 0, 1);
   }
