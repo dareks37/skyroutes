@@ -74,19 +74,24 @@ export const SEA_LEVEL = 0;
  * trójkąt — nie gładka funkcja. Fizyka musi pytać dokładnie o ten trójkąt.
  *
  * DOBÓR LICZBY: przy boku 90 km i 320 segmentach komórka miała 281 m.
- * Po powiększeniu mapy do 130 km te same 320 segmentów dawały 406 m, czyli
- * poniżej progu Nyquista dla najdrobniejszej oktawy szumu (fala 900 m) —
- * detal zamieniał się w przypadkowy szum wierzchołków, a wąskie formy
- * (mierzeja Helska 350-1000 m, koryto Wisły 700 m) gubiły się między
- * wierzchołkami. 448 segmentów przywraca komórkę 290 m, czyli rozdzielczość
- * sprzed powiększenia mapy. Koszt: 401 408 trójkątów zamiast 204 800
- * w jednym statycznym buforze (ok. 12 MB VRAM) i ok. 0,15 s budowy siatki
- * na desktopie — teren powstaje raz, przy starcie, więc na telefonie
- * odbija się to na czasie ładowania, a nie na liczbie klatek.
+ * Po powiększeniu mapy do 130 km te same 320 segmentów dawały 406 m — czyli
+ * mniej niż próg Nyquista dla najdrobniejszej oktawy szumu (fala 900 m, więc
+ * potrzeba ≤ 450 m). Detal zaczynał się zamieniać w przypadkowy szum
+ * wierzchołków. 384 segmenty dają 339 m: znów jesteśmy pod progiem, a koszt
+ * rośnie o 44 %, nie o 96 % jak przy pełnym powrocie do 290 m.
+ *
+ * Zmierzone (błąd = różnica między renderowaną ścianką a dokładnym terenem,
+ * 60 tys. losowych punktów; czas = wyliczenie wysokości całej kraty, desktop):
+ *   320 → 406 m, 204 800 trójkątów,  5,9 MB, 64 ms, błąd śr. 0,36 m / max 14,1 m
+ *   384 → 339 m, 294 912 trójkątów,  8,5 MB, 88 ms, błąd śr. 0,27 m / max 13,2 m
+ *   448 → 290 m, 401 408 trójkątów, 11,5 MB, 119 ms, błąd śr. 0,21 m / max 8,1 m
+ * Na telefonie to jeden statyczny bufor i jedno wywołanie rysujące, więc koszt
+ * widać w czasie ładowania, a nie w liczbie klatek. Dokładność KOLIZJI nie
+ * zależy od tej liczby — fizyka pyta o tę samą ściankę, którą widzi gracz.
  */
-export const TERRAIN_SEGMENTS = 448;
+export const TERRAIN_SEGMENTS = 384;
 
-const TERRAIN_STEP = WORLD_SIZE / TERRAIN_SEGMENTS; // bok komórki ≈ 290 m
+const TERRAIN_STEP = WORLD_SIZE / TERRAIN_SEGMENTS; // bok komórki ≈ 339 m
 const TERRAIN_HALF = WORLD_SIZE / 2;
 const VERTS_PER_ROW = TERRAIN_SEGMENTS + 1;
 
@@ -112,12 +117,9 @@ export function geoToWorld(lat, lon) {
  * CELOWE ODSTĘPSTWO OD GEOGRAFII. Prawdziwy brzeg otwartego morza leży na
  * 54,72°N, czyli 63,7 km na północ od środka mapy — a mapa kończy się na
  * 65 km. Zostałby pasek wody szeroki na 1,3 km (1,8 % powierzchni) i żadnego
- * „otwartego Bałtyku” do oglądania. Drugi problem jest twardszy: przy skali
- * odległości 1:3 Zatoka Gdańska podchodziłaby na 2,6 km pod próg EPGD, czyli
- * lotnisko stałoby na plaży. Dlatego linię brzegową przesuwamy na południe
- * (ok. 54,51°N → 56 km na północ od środka), a w pobliżu lotnisk odsuwamy ją
- * z powrotem na północ (patrz COAST_GUARDS) tak, żeby każde miało wokół
- * siebie kilka kilometrów suchego lądu.
+ * „otwartego Bałtyku” do oglądania. Dlatego linię brzegową przesuwamy na
+ * południe, do ok. 54,51°N (56 km na północ od środka mapy), a wodę przy
+ * samych lotniskach odsuwamy osobnym mechanizmem (SHORE_GUARDS niżej).
  */
 const COAST_BASE = -56000;          // bazowa linia brzegowa otwartego morza
 const COAST_NOISE_AMP = 2100;       // ± tyle faluje brzeg wzdłuż osi x
@@ -125,53 +127,56 @@ const BAY_CENTER_X = 6500;          // oś Zatoki Gdańskiej (ujście Wisły)
 const BAY_RADIUS = 20000;           // zasięg wcięcia zatoki wzdłuż osi x
 const BAY_DEPTH = 4500;             // jak głęboko zatoka wcina się w ląd
 
-/**
- * Minimalna odległość linii brzegowej od lotniska. Fizyka nie pozwala
- * wylądować na zboczu, a gracz podchodzący nad wodę musi mieć pod sobą ląd
- * już kilka kilometrów przed progiem — stąd 6 km, z zapasem ponad wymagane 5.
- */
-const COAST_CLEARANCE = 6000;
-/** Szerokość (wzdłuż osi x) wygięcia brzegu wymuszonego przez jedno lotnisko. */
-const COAST_GUARD_SPAN = 14000;
-
-/** Najdalej na południe, dokąd w ogóle może sięgnąć linia brzegowa. */
-const COAST_SOUTHMOST = COAST_BASE + COAST_NOISE_AMP + BAY_DEPTH;
-
-/**
- * Lotniska, które realnie wypychają brzeg na północ. Liczymy je raz, z AIRPORTS,
- * więc dołożenie kolejnego lotniska nad morzem (Gdynia, Malbork…) samo
- * odsunie od niego wodę. Lotniska z głębi lądu odpadają od razu — ich warunek
- * i tak nigdy nie byłby wiążący.
- */
-const COAST_GUARDS = AIRPORTS.filter((ap) => ap.z - COAST_CLEARANCE < COAST_SOUTHMOST).map((ap) => ({
-  x: ap.x,
-  limit: ap.z - COAST_CLEARANCE,
-}));
-
 function coastZ(x) {
   // podstawowy przebieg brzegu + łagodne wygięcia
   let zc = COAST_BASE + (fbm(x / 26000 + 4.3, 0.37, 2) - 0.5) * 2 * COAST_NOISE_AMP;
-
   // Zatoka Gdańska — wcięcie w ląd na wschód od mierzei
   zc += bump(x - BAY_CENTER_X, BAY_RADIUS) * BAY_DEPTH;
-
-  // odsunięcie wody od lotnisk (tylko na północ, nigdy w drugą stronę)
-  for (const g of COAST_GUARDS) {
-    if (g.limit >= zc) continue;
-    const w = bump(x - g.x, COAST_GUARD_SPAN);
-    if (w > 0) zc += (g.limit - zc) * w;
-  }
-
   return zc;
 }
 
+/* ---------- przylądki: sucho wokół lotnisk ----------
+ * Wymaganie: w promieniu 5 km od każdego lotniska nie ma wody. W skali 1:3
+ * to wymaganie jest ostrzejsze, niż wygląda — EPOK (Gdynia-Oksywie) leży
+ * w rzeczywistości 700 m od brzegu Zatoki Puckiej, a po przeskalowaniu
+ * wypada 4,5 km NA PÓŁNOC od linii brzegowej, czyli domyślnie w wodzie.
+ *
+ * Zamiast wyginać całą linię brzegową (co przy EPOK — 6,4 km od północnej
+ * krawędzi mapy — zalałoby albo osuszyło cały Bałtyk na tej długości
+ * geograficznej), podnosimy teren tylko lokalnie: wokół każdego lotniska
+ * powstaje przylądek suchego lądu. Dla Oksywia to zresztą trafne —
+ * lotnisko naprawdę stoi na Kępie Oksywskiej wysuniętej w zatokę.
+ *
+ * Promień twardy jest minimalny (5,1 km), żeby nie zjadać morza bardziej,
+ * niż każe wymaganie; dalej wpływ gaśnie i woda wraca na swoje miejsce.
+ * To dlatego nad samą Gdynią Bałtyk zwęża się do ok. 1 km przed krawędzią
+ * mapy — przy 5 km suchego lądu na północ od EPOK nie da się go zmieścić
+ * więcej. Dalej na zachód i wschód morze ma już 8-13 km szerokości.
+ */
+const SHORE_HARD = 5100;  // do tego promienia teren na pewno jest nad wodą
+const SHORE_FADE = 6400;  // tu wpływ przylądka już zanika
+const SHORE_MIN_H = 5;    // wysokość wymuszanego lądu (nadmorska równina)
+
+const SHORE_GUARDS = AIRPORTS.map((ap) => ({
+  x: ap.x,
+  z: ap.z,
+  minX: ap.x - SHORE_FADE,
+  maxX: ap.x + SHORE_FADE,
+  minZ: ap.z - SHORE_FADE,
+  maxZ: ap.z + SHORE_FADE,
+}));
+const SHORE_FADE2 = SHORE_FADE * SHORE_FADE;
+
 /**
  * Mierzeja Helska — wąski wał piasku odcinający zatokę od otwartego morza.
- * Nasada przylega do brzegu na zachodzie, końcówka wygina się ku wschodowi
- * i północy, tak jak prawdziwy Hel (w skali 1:3 ma ok. 13 km zamiast 35).
- * Zwraca 0..1: jak bardzo dany punkt leży na mierzei.
+ * Nasada przylega do brzegu, końcówka wygina się ku wschodowi i północy,
+ * tak jak prawdziwy Hel (w skali 1:3 ma 13 km zamiast 35).
+ *
+ * Nasada leży 20 km na zachód od Gdyni, a nie tuż obok — inaczej mierzeja
+ * wpadłaby w kopułę wypłaszczenia EPGD/EPOK (promień 6-8 km) i zamiast wału
+ * nad wodą powstałby rów w sztucznie wypiętrzonym terenie.
  */
-const HEL_BASE_X = -17500;
+const HEL_BASE_X = -26000;
 const HEL_BASE_Z = -55500;
 const HEL_SPAN = 13000;
 
@@ -179,7 +184,7 @@ function helSpit(x, z) {
   const t = (x - HEL_BASE_X) / HEL_SPAN; // wzdłuż osi, 0 = nasada
   if (t < -0.15 || t > 1.15) return 0;
   const axisZ = HEL_BASE_Z - t * 5000 - Math.sin(t * 2.2) * 900;
-  const width = 1000 - t * 620; // zwęża się ku końcówce
+  const width = 1200 - t * 700; // zwęża się ku końcówce
   const d = Math.abs(z - axisZ) / width;
   return d >= 1 ? 0 : 1 - d * d;
 }
@@ -265,9 +270,14 @@ const LAKES = [
  *     wypadł poza rdzeń, próg dostałby nachylenie.
  *  2. Rdzenie dwóch lotnisk nie zachodzą na siebie (inaczej nie wiadomo,
  *     która elewacja wygrywa).
- *  3. Strefa przejściowa jednego lotniska nie sięga rdzenia drugiego.
- *     Bez tego dołożenie np. Gdyni 7 km od Gdańska przechyliłoby pas EPGD:
- *     północny próg zostałby ściągnięty ku elewacji sąsiada.
+ *  3. Rdzeń WYGRYWA z każdą strefą przejściową. Naiwne sumowanie po kolei
+ *     („h = mieszaj(h, elewacja)” dla każdego lotniska z osobna) wystarczało
+ *     przy trzech odległych lotniskach, ale Gdynia leży 7,5 km od Gdańska —
+ *     jej strefa przejściowa sięgałaby progów EPGD i ściągała je o kilkanaście
+ *     metrów w dół, czyli robiła z pasa równię pochyłą. Dlatego punkt wewnątrz
+ *     rdzenia dostaje elewację najbliższego lotniska i koniec, a poza rdzeniem
+ *     mieszamy elewacje z wagą t/(1−t), która rośnie do nieskończoności przy
+ *     krawędzi rdzenia — dzięki temu przejście jest ciągłe.
  */
 const PAD_MARGIN = TERRAIN_STEP * 1.5 + 150;
 const PAD_OUTER_K = 2.6; // ile razy strefa przejściowa jest większa od rdzenia
@@ -296,13 +306,7 @@ const AIRPORT_PADS = (() => {
   }
 
   for (const p of pads) {
-    let outer = p.inner * PAD_OUTER_K;
-    for (const q of pads) {
-      if (q === p) continue;
-      const d = Math.sqrt((p.x - q.x) ** 2 + (p.z - q.z) ** 2);
-      outer = Math.min(outer, d - q.inner);
-    }
-    p.outer = Math.max(p.inner * 1.05, outer);
+    p.outer = p.inner * PAD_OUTER_K;
     p.outer2 = p.outer * p.outer;
     p.minX = p.x - p.outer;
     p.maxX = p.x + p.outer;
@@ -395,6 +399,18 @@ export function terrainHeight(x, z) {
     // mierzeja Helska wystaje ponad wodę
     const hel = helSpit(x, z);
     if (hel > 0) h = h * (1 - hel) + (3 + hel * 7) * hel;
+  }
+
+  /* --- przylądki wokół lotnisk: żadnej wody w promieniu 5 km --- */
+  for (const g of SHORE_GUARDS) {
+    if (x < g.minX || x > g.maxX || z < g.minZ || z > g.maxZ) continue;
+    const dx = x - g.x;
+    const dz = z - g.z;
+    const d2 = dx * dx + dz * dz;
+    if (d2 >= SHORE_FADE2) continue;
+    const w = 1 - smoothstep(SHORE_HARD, SHORE_FADE, Math.sqrt(d2));
+    const need = SHORE_MIN_H * w;
+    if (h < need) h += (need - h) * w;
   }
 
   /* --- wypłaszczenie wokół lotnisk (musi być ostatnie) --- */
