@@ -148,7 +148,9 @@ export class FlightModel {
     const drag = this.dragCoef * dragMul * rho * this.speed * this.speed;
 
     _fwd.set(0, 0, -1).applyQuaternion(this.quaternion);
-    let accel = (thrust - drag) / perf.mass - G * _fwd.y;
+    // Składowa grawitacji działa wzdłuż osi lotu tylko w powietrzu — na pasie
+    // ciężar przenosi podwozie, więc uniesiony dziób nie może hamować rozbiegu.
+    let accel = (thrust - drag) / perf.mass - (this.onGround ? 0 : G * _fwd.y);
 
     if (this.onGround) {
       accel -= 0.9; // opór toczenia

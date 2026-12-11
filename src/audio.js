@@ -696,7 +696,9 @@ export function createAudio() {
     const warpPitch = info.timewarp > 1 ? 1 + Math.min(0.22, (info.timewarp - 1) * 0.06) : 1;
     // Silnik nigdy nie stoi całkiem — bieg jałowy to ~12% obrotów.
     const rpm = 0.12 + spool * 0.88;
-    const hz = p.baseHz * (0.55 + rpm * 0.95) * warpPitch;
+    // Dolny limit 24 Hz: niżej głośniki laptopów i telefonów i tak nic nie oddadzą,
+    // a sam ruch membrany słychać jako nieprzyjemne trzaski.
+    const hz = Math.max(24, p.baseHz * (0.55 + rpm * 0.95) * warpPitch);
 
     for (const e of engOscs) {
       if (e.osc.frequency) ramp(e.osc.frequency, hz * e.ratio, 0.12);
@@ -1054,9 +1056,8 @@ export function createAudio() {
         decay: 0.3,
       });
     }
-
-    // po przyziemieniu zapowiedzi kasujemy — kolejne podejście zacznie od zera
-    firedCallouts.clear();
+    // Zapowiedzi NIE są tu kasowane: uzbrajają się dopiero po wzniesieniu
+    // powyżej CALLOUT_RESET_FT, więc odbicie od pasa ich nie powtórzy.
   }
 
   /**

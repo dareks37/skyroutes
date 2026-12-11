@@ -182,7 +182,6 @@ let gameState = 'menu';
 let flight = null;        // FlightModel
 let model = null;         // { group, gearGroup, beacon, ... }
 let spec = null;          // specyfikacja samolotu z aircraft.js
-let fromAirport = null;
 let toAirport = null;
 let config = null;        // { aircraftId, fromId, toId } — do powtórki lotu
 
@@ -278,7 +277,6 @@ function startFlight(selection) {
 
   config = { aircraftId: aircraftSpec.id, fromId: from.id, toId: to.id };
   spec = aircraftSpec;
-  fromAirport = from;
   toAirport = to;
 
   /* --- model 3D --- */
