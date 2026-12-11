@@ -27,7 +27,13 @@ import {
   terrainHeightMesh,
   terrainColor,
 } from './terrain.js';
-import { AIRPORTS, runwayLabel } from './airports.js';
+import { AIRPORTS, runwayLabel, headingToVector, runwayPoint } from './airports.js';
+// Progi kątowe PAPI mają JEDNO źródło prawdy. Definiuje je approach.js (tam są
+// opisane i tam korzysta z nich podgląd PAPI na wskaźniku ILS), a world.js —
+// właściciel lamp 3D — importuje tę samą tablicę. Dzięki temu lampa na pasie
+// i kratka na ekranie nigdy nie pokażą dwóch różnych rzeczy.
+// (approach.js nie importuje world.js, więc cyklu nie ma.)
+import { PAPI_ANGLES } from './approach.js';
 
 /* ------------------------------------------------------------------ */
 /*  Stałe konfiguracyjne                                               */
@@ -35,6 +41,12 @@ import { AIRPORTS, runwayLabel } from './airports.js';
 
 // TERRAIN_SEGMENTS pochodzi z terrain.js — fizyka i siatka MUSZĄ mieć tę samą
 // rozdzielczość (321x321 wierzchołków, ~205k trójkątów, 1 drawcall).
+/**
+ * Promień kopuły nieba. Celowo NIE zależy od WORLD_SIZE — kopuła jedzie razem
+ * z kamerą i jest skalowana pod jej `far` (patrz update()), więc liczy się
+ * wyłącznie relacja do far plane. Przy `depthTest: false` nic jej nie przesłoni
+ * niezależnie od tego, jak duża będzie mapa.
+ */
 const SKY_RADIUS = 60000;
 const SKY_TOP = 0x1b4fa8; // głęboki błękit zenitu
 const SKY_HORIZON = 0xbcd6ea; // jasna mgiełka przy horyzoncie
@@ -48,12 +60,32 @@ const SKY_HORIZON = 0xbcd6ea; // jasna mgiełka przy horyzoncie
  */
 const FOG_DENSITY = 0.000034;
 
+/**
+ * Pierścień horyzontu — kolejne obręcze wyprowadzone poza mapę.
+ * scale: mnożnik odległości od środka, k/add: wysokość = h_brzegu * k + add.
+ * (Deklarowany przed wodą, bo to z niego wynika rozmiar tafli.)
+ */
+const SKIRT_RINGS = [
+  { scale: 1.0, k: 1.0, add: 0 },
+  { scale: 1.08, k: 0.88, add: -4 },
+  { scale: 1.35, k: 0.4, add: -14 },
+  { scale: 2.0, k: 0.05, add: -32 },
+  { scale: 3.0, k: 0.0, add: -60 },
+];
+
+/** Jak daleko od środka mapy sięga najdalsza obręcz pierścienia (mnożnik WORLD_SIZE/2). */
+const SKIRT_MAX_SCALE = SKIRT_RINGS.reduce((m, r) => Math.max(m, r.scale), 1);
+
 /* --- woda ---------------------------------------------------------- */
 /**
- * Bok tafli. Musi przykryć cały pierścień horyzontu (SKIRT_RINGS sięga
- * 3 * half = 135 km od środka), inaczej za krawędzią lądu zrobiłaby się dziura.
+ * Bok tafli. Musi przykryć cały pierścień horyzontu, inaczej za krawędzią lądu
+ * zrobiłaby się dziura. Połowa boku musi być >= SKIRT_MAX_SCALE * WORLD_SIZE/2,
+ * stąd mnożnik SKIRT_MAX_SCALE z 7 % zapasu. Dla WORLD_SIZE = 90 km i obręczy
+ * 3.0 daje to 288 km — dokładnie tyle, co poprzednia stała 3.2.
+ * Liczymy z SKIRT_RINGS, żeby dołożenie obręczy albo zmiana rozmiaru mapy nie
+ * wymagały pamiętania o drugiej liczbie.
  */
-const WATER_SIZE = WORLD_SIZE * 3.2; // 288 km
+const WATER_SIZE = WORLD_SIZE * SKIRT_MAX_SCALE * 1.07;
 /** Górny zakres mapy głębin [m]. Głębiej niż tyle i tak nie widać różnicy. */
 const WATER_DEPTH_MAX = 24;
 /** Dystans [m], na którym gasną drobne fale (anty-migotanie) i martwa fala. */
@@ -64,22 +96,28 @@ const SHALLOW_TINT = new THREE.Color(0x7fd6cf);
 const FOAM_TINT = new THREE.Color(0xf4fbfd);
 
 /**
- * Pierścień horyzontu — kolejne obręcze wyprowadzone poza mapę.
- * scale: mnożnik odległości od środka, k/add: wysokość = h_brzegu * k + add.
+ * Chmury. GĘSTOŚĆ jest stałą projektową (1 chmura na ~31 km² — da się między nie
+ * wlecieć i nad nie wyjść), a LICZBA wynika z powierzchni mapy. Stała 260 pasowała
+ * wyłącznie do mapy 90 x 90 km; przy 124 km niebo zrobiłoby się o 47 % puste.
+ * Limity trzymają koszt w ryzach (1 drawcall, ale 1 macierz na chmurę na klatkę).
  */
-const SKIRT_RINGS = [
-  { scale: 1.0, k: 1.0, add: 0 },
-  { scale: 1.08, k: 0.88, add: -4 },
-  { scale: 1.35, k: 0.4, add: -14 },
-  { scale: 2.0, k: 0.05, add: -32 },
-  { scale: 3.0, k: 0.0, add: -60 },
-];
-
-const CLOUD_COUNT = 260; // ~1 chmura na 31 km² — da się między nie wlecieć i nad nie wyjść
+const CLOUD_PER_KM2 = 1 / 31;
+const CLOUD_COUNT = Math.round(
+  Math.min(620, Math.max(120, ((WORLD_SIZE / 1000) * (WORLD_SIZE / 1000)) * CLOUD_PER_KM2))
+);
 const CLOUD_MIN_Y = 900;
 const CLOUD_MAX_Y = 3800;
+/**
+ * Minimalny prześwit chmury nad terenem [m]. Wysokości CLOUD_MIN_Y / CLOUD_MAX_Y
+ * są liczone od poziomu morza, więc na mapie z górami wyższymi niż 900 m chmura
+ * wylosowana nisko wlazłaby w zbocze. Przy budowie podnosimy ją ponad teren.
+ */
+const CLOUD_MIN_CLEARANCE = 250;
 const CLOUD_LOW_BIAS = 1.7; // wykładnik losowania wysokości: większość chmur w dolnym piętrze
 const CLOUD_DRIFT = 7; // m/s — delikatny dryf na wschód
+
+/** Wysokość słupa światła nad celem — ponad górne piętro chmur, żeby był widoczny. */
+const PILLAR_HEIGHT = CLOUD_MAX_Y + 400;
 
 /* --- faktura terenu ------------------------------------------------ */
 const TERRAIN_DETAIL_SIZE = 256; // bok tekstury szumu w pikselach
@@ -118,14 +156,42 @@ const SPAWN_TRIES = 3.4; // ile kandydatów na slot — gęsty las wypełnia kaf
  * więc jedyne ryzyko to zasłanianie podejścia — stąd zapasy w osi pasa.
  *
  * side  — połowa szerokości korytarza [m]
- * end   — ile metrów za progiem pasa korytarz jeszcze obowiązuje
- *         (światła podejścia sięgają 900 m, stąd minimum 1100 m)
+ * end   — ile metrów za progiem pasa korytarz jeszcze obowiązuje; liczone
+ *         z zasięgu świateł podejścia (APPROACH_LIGHT_REACH) plus zapas, żeby
+ *         skrócenie albo wydłużenie linii świateł nie wymagało drugiej edycji.
  */
-const CLEAR_TREE = { side: 700, end: 1400 };
-const CLEAR_BUSH = { side: 480, end: 1100 };
-const CLEAR_ROCK = { side: 900, end: 1600 };
-const CLEAR_FARM = { side: 900, end: 1500 };
+/** Światła podejścia: tyle rzędów co APPROACH_LIGHT_SPACING metrów przed progiem. */
+const APPROACH_LIGHT_ROWS = 15;
+const APPROACH_LIGHT_SPACING = 60;
+const APPROACH_LIGHT_REACH = APPROACH_LIGHT_ROWS * APPROACH_LIGHT_SPACING; // 900 m
+const CLEAR_TREE = { side: 700, end: APPROACH_LIGHT_REACH + 500 };
+const CLEAR_BUSH = { side: 480, end: APPROACH_LIGHT_REACH + 200 };
+const CLEAR_ROCK = { side: 900, end: APPROACH_LIGHT_REACH + 700 };
+const CLEAR_FARM = { side: 900, end: APPROACH_LIGHT_REACH + 600 };
 const AP_CLEAR_MAST = 2.4; // maszt w strefie podejścia to zły pomysł — zostaje koło
+
+/* --- PAPI (patrz sekcja 4b) ---------------------------------------- */
+/** Odległość pierwszej lampy od KRAWĘDZI pasa [m] (ICAO Annex 14: ok. 15 m). */
+const PAPI_EDGE_OFFSET = 15;
+/** Rozstaw lamp w zespole [m]. */
+const PAPI_SPACING = 9;
+/** Zespół stoi na wysokości punktu przyziemienia — tyle metrów za progiem. */
+const PAPI_AIM_OFFSET = 300;
+/** Wysokość soczewki nad poziomem lotniska [m]. */
+const PAPI_LAMP_HEIGHT = 2.1;
+/** Rozmiar obudowy lampy [m] — ten sam rząd wielkości co reszta świateł pasa. */
+const PAPI_BOX_SIZE = 4.2;
+/** Połowa szerokości wiązki w poziomie [°] — poza nią lampy są dla nas zgaszone. */
+const PAPI_BEAM_DEG = 15;
+const PAPI_BEAM_TAN = Math.tan((PAPI_BEAM_DEG * Math.PI) / 180);
+/** Zasięg, w którym w ogóle zapalamy lampy [m]. Cecha optyki, nie mapy. */
+const PAPI_RANGE = 20000;
+/** Rozmiar poświaty na ekranie [px] — stały, niezależny od odległości. */
+const PAPI_GLOW_PX = 13;
+const PAPI_COL_WHITE = 0xffffff;
+const PAPI_COL_RED = 0xff3322;
+/** Lampa poza wiązką: ciemna obudowa, zero poświaty (nie „kłamie" kolorem). */
+const PAPI_COL_OFF = 0x33383d;
 
 const SHADOW_MAX_AGL = 800; // powyżej tej wysokości nad terenem cień znika
 
@@ -389,7 +455,12 @@ function makeRunwayTexture(ap) {
   // --- asfalt + ziarno ---
   g.fillStyle = '#2f3337';
   g.fillRect(0, 0, W, H);
-  const rng = makeRng(0xa5f0 + ap.id.charCodeAt(0));
+  // ziarno z identyfikatora lotniska — ale tak, żeby pusty/nietypowy id
+  // nie dał NaN (makeRng(NaN) zwraca same NaN-y i ziarno asfaltu znika)
+  const idSeed = String(ap.id || '')
+    .split('')
+    .reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7);
+  const rng = makeRng(0xa5f0 + idSeed);
   for (let i = 0; i < 900; i++) {
     g.fillStyle = rng() > 0.5 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0.05)';
     g.fillRect(rng() * W, rng() * H, 1 + rng() * 10, 1 + rng() * 10);
@@ -1004,7 +1075,9 @@ function buildAirport(ap, shared) {
 
   // krawędziowe co ~150 m, białe
   const edgeD = W / 2 + 5;
-  const edgeSteps = Math.floor(L / 150);
+  // max(1, ...) — przy pasie krótszym niż 150 m dzielilibyśmy przez zero
+  // i wszystkie światła krawędziowe wylądowałyby na NaN (niewidoczne instancje).
+  const edgeSteps = Math.max(1, Math.floor(L / 150));
   for (let i = 0; i <= edgeSteps; i++) {
     const s = -L / 2 + (i * L) / edgeSteps;
     add(s, -edgeD, 1.0, 0xfff4d6, 3.2);
@@ -1021,28 +1094,26 @@ function buildAirport(ap, shared) {
     add(L / 2 + 28, d, 1.0, 0xff3322, 3.0);
   }
 
-  // światła podejścia: ~900 m przed każdym progiem, w osi pasa
+  // światła podejścia: APPROACH_LIGHT_REACH metrów przed każdym progiem, w osi pasa
+  const barRow = Math.max(1, Math.round(APPROACH_LIGHT_ROWS * 0.53)); // poprzeczka ~300 m przed progiem
   for (const sign of [-1, 1]) {
-    for (let k = 1; k <= 15; k++) {
-      const s = sign * (L / 2 + k * 60);
+    for (let k = 1; k <= APPROACH_LIGHT_ROWS; k++) {
+      const s = sign * (L / 2 + k * APPROACH_LIGHT_SPACING);
       add(s, 0, 1.4, 0xffffff, 3.4);
-      if (k === 8) {
-        // poprzeczka 300 m przed progiem
+      if (k === barRow) {
         for (const d of [-45, -22, 22, 45]) add(s, d, 1.4, 0xffffff, 3.2);
       }
     }
   }
 
-  // PAPI — po lewej stronie progu, patrząc z podchodzącego samolotu
-  const papiColors = [0xffffff, 0xffffff, 0xff3322, 0xff3322];
-  for (const sign of [-1, 1]) {
-    const s = sign * (L / 2 - 330);
-    for (let k = 0; k < 4; k++) {
-      // dla progu -L/2 lewa strona to lokalne -X, dla +L/2 odwrotnie
-      const d = -sign * (W / 2 + 28 + k * 11);
-      add(s, d, 1.6, papiColors[k], 4.2);
-    }
-  }
+  /* --- PAPI NIE JEST TUTAJ ---
+   * Do wersji z 11.12 stały tu cztery lampy na instancję wspólnego mesha, ze
+   * stałym kolorem „2 białe + 2 czerwone". Obok nich approach.js stawiał drugi,
+   * tym razem reagujący na kąt podejścia zestaw — gracz na finalnej widział dwa
+   * zestawy po dwóch stronach pasa pokazujące RÓŻNE rzeczy.
+   * Teraz PAPI jest JEDNO, zbudowane w buildPapi() dla wszystkich progów
+   * wszystkich lotnisk i zapalane w updatePapiLights() z realnego kąta.
+   * Nie może siedzieć w tym mesh'u, bo kolory w `defs` są wypalane raz.      */
 
   const lights = new THREE.InstancedMesh(shared.geoLightBox, shared.matLights, defs.length);
   lights.name = 'lights';
@@ -1071,7 +1142,9 @@ function buildAirport(ap, shared) {
     fog: false,
   });
   const pillar = new THREE.Mesh(shared.geoPillar, pillarMat);
-  pillar.position.set(0, 2000, 0); // lokalnie nad środkiem pasa
+  // lokalnie nad środkiem pasa; środek walca = połowa jego wysokości,
+  // żeby podstawa zawsze stała na poziomie lotniska
+  pillar.position.set(0, PILLAR_HEIGHT / 2, 0);
   pillar.visible = false;
   pillar.renderOrder = 2;
   pillar.name = 'pillar';
@@ -1081,11 +1154,179 @@ function buildAirport(ap, shared) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  4b. PAPI — JEDYNY zestaw świateł ścieżki w grze                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * PAPI dla KAŻDEGO progu KAŻDEGO lotniska, w jednym InstancedMesh (obudowy)
+ * i jednym obiekcie Points (poświata widoczna z kilkunastu kilometrów).
+ *
+ * Dlaczego tutaj, a nie w approach.js:
+ *   • PAPI to wyposażenie lotniska, dokładnie jak światła krawędziowe pasa —
+ *     ma świecić zawsze, także na lotnisku, które nie jest celem lotu;
+ *   • grupa approach.js znika po `setVisible(false)` (klawisz I chowa wskaźnik
+ *     ILS) — razem z nią znikałyby lampy stojące fizycznie przy pasie;
+ *   • approach.js obsługuje tylko JEDEN aktywny próg, więc pozostałe siedem
+ *     progów na mapie zostawałoby bez PAPI albo ze świecącym na stałe kłamstwem.
+ * Kąt liczymy identycznym wzorem co approach.js (kąt do PROGU, nie do punktu
+ * przyziemienia), a progi kątowe pochodzą z jednej tablicy PAPI_ANGLES — dzięki
+ * temu lampy na pasie i podgląd PAPI na wskaźniku zawsze pokazują to samo.
+ *
+ * Położenie: po LEWEJ stronie pasa patrząc z podchodzącego samolotu (ICAO),
+ * PAPI_AIM_OFFSET metrów za progiem. Wszystko liczone z `AIRPORTS[]`
+ * (runwayWidth, runwayLength, elevation, heading) — zero stałych zależnych
+ * od obecnego kształtu mapy.
+ *
+ * @param {THREE.Texture} glowTex miękka plama (ta sama co chmury/cień)
+ */
+function buildPapi(shared, glowTex) {
+  const units = []; // jeden wpis na PRÓG (4 lampy)
+  const pts = [];
+
+  for (const ap of AIRPORTS) {
+    const half = ap.runwayLength / 2;
+    for (const t of [-1, 1]) {
+      // próg t = -1 przelatujemy lecąc kursem pasa, t = +1 kursem + 180
+      const course = t < 0 ? ap.heading : ap.heading + 180;
+      const dir = headingToVector(course); // kierunek lądowania
+      const right = headingToVector(course + 90);
+      const p = runwayPoint(ap, t);
+      const base = pts.length / 3;
+
+      for (let k = 0; k < 4; k++) {
+        // i = 0 najbliżej pasa; minus = w LEWO od kierunku lądowania
+        const side = -(ap.runwayWidth / 2 + PAPI_EDGE_OFFSET + k * PAPI_SPACING);
+        // zespół nie może wyjść poza pas — AIM_OFFSET przycinamy do połowy długości
+        const aim = Math.min(PAPI_AIM_OFFSET, half * 0.6);
+        pts.push(
+          p.x + dir.x * aim + right.x * side,
+          ap.elevation + PAPI_LAMP_HEIGHT,
+          p.z + dir.z * aim + right.z * side
+        );
+      }
+
+      units.push({
+        x: p.x,
+        y: ap.elevation,
+        z: p.z,
+        dx: dir.x,
+        dz: dir.z,
+        rx: right.x,
+        rz: right.z,
+        base,
+        lit: -2, // ile lamp świeci na biało; -1 = zgaszone, -2 = jeszcze nieustawione
+      });
+    }
+  }
+
+  const n = pts.length / 3;
+  const positions = new Float32Array(pts);
+  const colors = new Float32Array(n * 3);
+
+  /* --- obudowy: jeden InstancedMesh na całą mapę (1 drawcall) --- */
+  const mesh = new THREE.InstancedMesh(shared.geoLightBox, shared.matLights, Math.max(1, n));
+  mesh.name = 'papi';
+  mesh.frustumCulled = false;
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < n; i++) {
+    dummy.position.set(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.setScalar(PAPI_BOX_SIZE);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+    mesh.setColorAt(i, new THREE.Color(PAPI_COL_OFF));
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+
+  /* --- poświata: Points o stałym rozmiarze na ekranie (1 drawcall) ---
+   * Odpowiednik sprite'ów z `sizeAttenuation: false`, których używał
+   * approach.js, ale w jednym obiekcie zamiast ośmiu na próg. Barwa czarna
+   * przy blendingu addytywnym = lampa niewidoczna, więc „zgaszone" nic nie
+   * kosztuje i niczego nie rysuje. */
+  const glowGeo = new THREE.BufferGeometry();
+  glowGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  glowGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  glowGeo.computeBoundingSphere();
+  const glowMat = new THREE.PointsMaterial({
+    size: PAPI_GLOW_PX,
+    sizeAttenuation: false,
+    map: glowTex,
+    vertexColors: true,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    fog: false,
+    toneMapped: false,
+  });
+  const glow = new THREE.Points(glowGeo, glowMat);
+  glow.name = 'papiGlow';
+  glow.frustumCulled = false;
+  glow.renderOrder = 3;
+
+  const tmp = new THREE.Color();
+  const colAttr = glowGeo.attributes.color;
+
+  /**
+   * Zapala lampy zgodnie z kątem, pod jakim obserwator widzi próg.
+   * @param {number|null} ox obserwator (samolot, a w menu kamera)
+   */
+  function update(ox, oy, oz) {
+    let changed = false;
+
+    for (const u of units) {
+      let white = -1; // -1 = poza wiązką / poza zasięgiem
+
+      if (ox !== null) {
+        const rx = ox - u.x;
+        const rz = oz - u.z;
+        const d = -(rx * u.dx + rz * u.dz); // dodatnie PRZED progiem
+        if (d > 0 && d < PAPI_RANGE) {
+          const lat = rx * u.rx + rz * u.rz;
+          if (Math.abs(lat) < d * PAPI_BEAM_TAN) {
+            // ten sam wzór co approach.js: kąt z pozycji obserwatora do PROGU
+            const angle = (Math.atan2(oy - u.y, d) * 180) / Math.PI;
+            white = 0;
+            while (white < 4 && angle > PAPI_ANGLES[white]) white++;
+          }
+        }
+      }
+
+      if (u.lit === white) continue;
+      u.lit = white;
+      changed = true;
+
+      for (let k = 0; k < 4; k++) {
+        const i = u.base + k;
+        const hex = white < 0 ? PAPI_COL_OFF : k < white ? PAPI_COL_WHITE : PAPI_COL_RED;
+        mesh.setColorAt(i, tmp.setHex(hex));
+        if (white < 0) {
+          colors[i * 3] = 0;
+          colors[i * 3 + 1] = 0;
+          colors[i * 3 + 2] = 0;
+        } else {
+          colors[i * 3] = tmp.r;
+          colors[i * 3 + 1] = tmp.g;
+          colors[i * 3 + 2] = tmp.b;
+        }
+      }
+    }
+
+    if (changed) {
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      colAttr.needsUpdate = true;
+    }
+  }
+
+  return { mesh, glow, units, update };
+}
+
+/* ------------------------------------------------------------------ */
 /*  5. CHMURY                                                          */
 /* ------------------------------------------------------------------ */
 
-function buildClouds() {
-  const tex = makeCloudTexture();
+/** @param {THREE.Texture} tex miękka plama, współdzielona z PAPI i cieniem */
+function buildClouds(tex) {
   const mat = new THREE.MeshBasicMaterial({
     map: tex,
     transparent: true,
@@ -1103,12 +1344,25 @@ function buildClouds() {
   const half = WORLD_SIZE / 2;
   for (let i = 0; i < CLOUD_COUNT; i++) {
     const w = 700 + rng() * 2000;
+    const cx = (rng() * 2 - 1) * half;
+    // rozkład spłaszczony ku dołowi: gęste dolne piętro + rzadkie wysokie kłęby,
+    // dzięki czemu „wyjście nad chmury" zdarza się w typowym locie
+    const cy = CLOUD_MIN_Y + Math.pow(rng(), CLOUD_LOW_BIAS) * (CLOUD_MAX_Y - CLOUD_MIN_Y);
+    const cz = (rng() * 2 - 1) * half;
+    // Podniesienie ponad teren: CLOUD_MIN_Y jest liczone od poziomu morza,
+    // a na mapie z górami wyższymi niż 900 m chmura wylosowana nisko tkwiłaby
+    // w zboczu. Chmury dryfują wzdłuż +X i zawijają się przez całą mapę, więc
+    // bierzemy maksimum terenu na CAŁYM pasie o tym z (co 2 km) — inaczej
+    // gwarancja prześwitu przestawałaby obowiązywać po kilku minutach lotu.
+    let ridge = -Infinity;
+    for (let sx = -half; sx <= half; sx += 2000) {
+      const h = terrainHeightMesh(sx, cz);
+      if (h > ridge) ridge = h;
+    }
     data.push({
-      x: (rng() * 2 - 1) * half,
-      // rozkład spłaszczony ku dołowi: gęste dolne piętro + rzadkie wysokie kłęby,
-      // dzięki czemu „wyjście nad chmury" zdarza się w typowym locie
-      y: CLOUD_MIN_Y + Math.pow(rng(), CLOUD_LOW_BIAS) * (CLOUD_MAX_Y - CLOUD_MIN_Y),
-      z: (rng() * 2 - 1) * half,
+      x: cx,
+      y: Math.max(cy, ridge + CLOUD_MIN_CLEARANCE),
+      z: cz,
       w,
       h: w * (0.26 + rng() * 0.16),
       // wysokość „placka" oglądanego z góry — chmura ma wtedy wyglądać na okrągłą
@@ -1524,11 +1778,15 @@ export function createWorld(scene, options) {
   const waterUniforms = waterBuilt.uniforms;
   root.add(water);
 
+  /* --- miękka plama: chmury, poświata PAPI i cień samolotu (jedna tekstura) --- */
+  const softTex = makeCloudTexture();
+
   /* --- współdzielone geometrie i materiały lotnisk --- */
   const shared = {
     geoLightBox: new THREE.BoxGeometry(1, 1, 1),
     geoLightSphere: new THREE.SphereGeometry(1, 6, 4),
-    geoPillar: new THREE.CylinderGeometry(400, 400, 4000, 24, 1, true),
+    // słup nad celem ma sięgać ponad górne piętro chmur, inaczej znika w ławicy
+    geoPillar: new THREE.CylinderGeometry(400, 400, PILLAR_HEIGHT, 24, 1, true),
     matSkirt: new THREE.MeshLambertMaterial({ color: 0x3f5533 }),
     matConcrete: new THREE.MeshLambertMaterial({ color: 0x55595d }),
     matBuilding: new THREE.MeshLambertMaterial({ color: 0xc9ced6, flatShading: true }),
@@ -1553,8 +1811,13 @@ export function createWorld(scene, options) {
     windsocks.push({ mesh: built.windsock, phase: ap.x * 0.0001 });
   }
 
+  /* --- PAPI: jeden zestaw na próg, wspólny dla wszystkich lotnisk --- */
+  const papi = buildPapi(shared, softTex);
+  root.add(papi.mesh);
+  root.add(papi.glow);
+
   /* --- chmury --- */
-  const clouds = buildClouds();
+  const clouds = buildClouds(softTex);
   root.add(clouds.mesh);
 
   /* --- roślinność i obiekty referencyjne (strumieniowane wokół kamery) --- */
@@ -1571,7 +1834,7 @@ export function createWorld(scene, options) {
   shadowGeo.rotateX(-Math.PI / 2);
   const shadowMat = new THREE.MeshBasicMaterial({
     color: 0x0b1208,
-    alphaMap: clouds.mesh.material.map,
+    alphaMap: softTex,
     transparent: true,
     opacity: 0.4,
     depthWrite: false,
@@ -1604,7 +1867,11 @@ export function createWorld(scene, options) {
    * @param {number} elapsed       czas od startu gry w sekundach
    */
   function update(dt, aircraftPosition, camera, elapsed) {
-    const t = elapsed || 0;
+    // Odporność na śmieci z zewnątrz: NaN w `dt` wpisywałby się na stałe
+    // w pozycje chmur (c.x += NaN), a NaN w `elapsed` w uniform zegara fal —
+    // obu rzeczy nie da się już potem odratować.
+    const t = typeof elapsed === 'number' && isFinite(elapsed) ? elapsed : 0;
+    const step = typeof dt === 'number' && isFinite(dt) ? (dt < 0 ? 0 : dt > 1 ? 1 : dt) : 0;
 
     // --- kopuła nieba podąża za kamerą; skalujemy pod far plane ---
     if (camera) {
@@ -1644,13 +1911,25 @@ export function createWorld(scene, options) {
     // --- roślinność: doładowanie kafli wokół obserwatora ---
     vegetation.update(camX, camZ);
 
+    /* --- PAPI ---
+     * Kolor liczymy z pozycji SAMOLOTU (to jego ścieżka schodzenia jest
+     * oceniana), a w menu — gdy samolotu nie ma — z kamery, żeby lampy przy
+     * pasie nie były martwe na ekranie wyboru trasy. */
+    if (aircraftPosition) {
+      papi.update(aircraftPosition.x, aircraftPosition.y, aircraftPosition.z);
+    } else if (camera) {
+      papi.update(camX, camY, camZ);
+    } else {
+      papi.update(null, 0, 0);
+    }
+
     /* --- chmury: dryf + billboard zwrócony do kamery także w pionie ---
      * Billboard obracany wyłącznie wokół Y znikał, gdy patrzyło się na niego
      * z góry (płaszczyzna ustawiała się krawędzią do oka) — czyli dokładnie
      * wtedy, gdy przelot nad chmurami miał pokazywać wysokość. Teraz chmura
      * dokręca się też w pionie, a jej „wysokość" rośnie do szerokości placka,
      * więc z góry wygląda jak okrągły kłąb, a z boku jak spłaszczona ławica. */
-    const shift = CLOUD_DRIFT * dt;
+    const shift = CLOUD_DRIFT * step;
     for (let i = 0; i < clouds.data.length; i++) {
       const c = clouds.data[i];
       c.x += shift * c.speed;

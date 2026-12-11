@@ -54,8 +54,12 @@ const PAST_THRESHOLD = 400;  // ile metrów za progiem wskaźnik jeszcze działa
  *   2,833° .. 3,167°  -> 2 + 2     (idealnie)
  *   2,5°   .. 2,833°  -> 1 białe + 3 czerwone
  *   < 2,5°            -> 4 czerwone (za nisko)
+ *
+ * EKSPORTOWANE: lampy 3D przy pasie buduje i zapala `world.js` (PAPI to
+ * wyposażenie lotniska, nie wskaźnika), a ten moduł pokazuje ten sam stan
+ * na kratce wskaźnika ILS. Jedna tablica = oba obrazy zawsze zgodne.
  */
-const PAPI_ANGLES = [2.5, 2.8333333333333335, 3.1666666666666665, 3.5];
+export const PAPI_ANGLES = [2.5, 2.8333333333333335, 3.1666666666666665, 3.5];
 
 /** Bramki ścieżki 3D. */
 const GATE_COUNT = 12;
@@ -67,6 +71,53 @@ const GATE_SIZE_FAR = 300;  // bok ramki daleko
 /** Oś pasa w powietrzu. */
 const CENTERLINE_LEN = 15000;
 const CENTERLINE_SEGMENTS = 30; // odcinek + przerwa
+
+/* ------------------------------------------------------------------ */
+/*  Automatyczny wybór progu — i jego zmiana po odejściu na drugi krąg  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Dopóki samolot jest dalej niż tyle metrów od ŚRODKA lotniska, próg jest
+ * wybierany na bieżąco (bliższy wygrywa). Bliżej wskazanie się zatrzaskuje,
+ * żeby nie „przeskakiwało" przy manewrowaniu nad lotniskiem.
+ */
+const LOCK_DIST = 8000;
+
+/**
+ * PRZEŁĄCZENIE PROGU PO ZATRZAŚNIĘCIU (naprawa długu: odejście na drugi krąg).
+ *
+ * Zasada nadrzędna: dopóki aktywny próg jest PRZED nami, nie ruszamy go nigdy.
+ * Korekta kursu na finalnej — choćby o 45° — nie zmienia faktu, że próg leży
+ * z przodu, więc nie może niczego przełączyć. Przełączamy wyłącznie wtedy, gdy
+ * wszystkie poniższe warunki są spełnione JEDNOCZEŚNIE przez RESELECT_HOLD:
+ *
+ *   1. jesteśmy w powietrzu (na ziemi dobiegamy po pasie — to nie odejście),
+ *   2. aktywny próg został MINIĘTY o co najmniej RESELECT_PAST metrów,
+ *   3. próg przeciwny jest przed nami, dalej niż RESELECT_MIN_FINAL
+ *      (bliżej nie da się już zejść — to byłoby przełączenie bez sensu),
+ *   4. lecimy kursem tego progu z dokładnością RESELECT_ALIGN_DEG,
+ *   5. mieścimy się w stożku RESELECT_LAT_DEG wokół jego przedłużonej osi,
+ *   6. realnie się do niego zbliżamy (dodatnia prędkość zbliżania).
+ *
+ * Dlaczego akurat te liczby:
+ *   • RESELECT_ALIGN_DEG = 75° — tuż po przelocie nad pasem lecimy kursem
+ *     STAREGO progu, czyli 180° od nowego; warunek 4 blokuje przełączenie aż
+ *     do faktycznego zawrócenia. Krąg nadlotniskowy ma odcinek „z wiatrem"
+ *     dokładnie 180° od kursu lądowania, więc i on nie przełączy wskazania.
+ *   • RESELECT_LAT_DEG = 35° — klasyczny krąg leci 1,5 km w bok od osi; przy
+ *     RESELECT_MIN_FINAL = 1200 m daje to kąt atan(1500/1200) = 51° > 35°,
+ *     więc lot z wiatrem obok pasa nie jest mylony z podejściem.
+ *   • RESELECT_PAST = 600 m — tyle wystarczy, by wyjść poza strefę, w której
+ *     wskaźnik jeszcze pracuje (PAST_THRESHOLD = 400 m).
+ *   • RESELECT_HOLD = 3 s — przy 80 m/s to 240 m lotu; odfiltrowuje chwilowe
+ *     spełnienie warunków w przechyle, a nie opóźnia zauważalnie wskazania.
+ */
+const RESELECT_PAST = 600;
+const RESELECT_MIN_FINAL = 1200;
+const RESELECT_ALIGN_DEG = 75;
+const RESELECT_LAT_DEG = 35;
+const RESELECT_LAT_TAN = Math.tan(RESELECT_LAT_DEG * DEG);
+const RESELECT_HOLD = 3;
 
 /** Kolory (spójne ze style.css). */
 const COL_OK = 0x58e08a;
@@ -201,31 +252,6 @@ function injectStyle() {
 }
 
 /* ================================================================== */
-/*  Tekstura poświaty świateł PAPI                                    */
-/* ================================================================== */
-
-function makeGlowTexture() {
-  if (!hasDocument()) return null;
-  const c = document.createElement('canvas');
-  if (!c.getContext) return null;
-  c.width = 64;
-  c.height = 64;
-  const g = c.getContext('2d');
-  if (!g) return null;
-  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
-  grad.addColorStop(0.0, 'rgba(255,255,255,1)');
-  grad.addColorStop(0.18, 'rgba(255,255,255,0.95)');
-  grad.addColorStop(0.42, 'rgba(255,255,255,0.32)');
-  grad.addColorStop(0.72, 'rgba(255,255,255,0.08)');
-  grad.addColorStop(1.0, 'rgba(255,255,255,0)');
-  g.fillStyle = grad;
-  g.fillRect(0, 0, 64, 64);
-  const tex = new THREE.CanvasTexture(c);
-  tex.needsUpdate = true;
-  return tex;
-}
-
-/* ================================================================== */
 /*  Fabryka                                                           */
 /* ================================================================== */
 
@@ -298,39 +324,16 @@ export function createApproach(scene) {
   centerLine.renderOrder = 2;
   root.add(centerLine);
 
-  /* --- PAPI (dynamiczne) --- */
-  const glowTex = makeGlowTexture();
-  const papiGroup = new THREE.Group();
-  root.add(papiGroup);
-
-  const papiGeo = new THREE.BoxGeometry(2.2, 1.6, 1.2);
-  const papiLights = [];
-  for (let i = 0; i < 4; i++) {
-    const mat = new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false });
-    const box = new THREE.Mesh(papiGeo, mat);
-    box.frustumCulled = false;
-
-    const spriteMat = new THREE.SpriteMaterial({
-      map: glowTex,
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.95,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      sizeAttenuation: false, // stały rozmiar na ekranie — widoczne i z 10 km
-      fog: false,
-    });
-    const halo = new THREE.Sprite(spriteMat);
-    // sizeAttenuation=false -> `scale` oznacza stały rozmiar na ekranie
-    // (ok. 2% szerokości okna), więc światło widać tak samo z 500 m i z 20 km.
-    halo.scale.set(0.034, 0.034, 1);
-    halo.frustumCulled = false;
-    halo.renderOrder = 3;
-    box.add(halo);
-
-    papiGroup.add(box);
-    papiLights.push({ box, mat, halo, spriteMat, white: null });
-  }
+  /* --- PAPI 3D: JUŻ TUTAJ NIE STOI ---
+   * Do wersji z 11.12 ten moduł stawiał własny komplet czterech lamp obok
+   * progu, a `world.js` stawiał drugi — stały, nigdy niezmieniający koloru.
+   * Gracz na finalnej widział dwa zestawy pokazujące różne rzeczy.
+   * Teraz lampy należą do `world.js` (jeden zestaw na każdy próg każdego
+   * lotniska, zapalany z realnego kąta), a tutaj zostaje wyłącznie podgląd
+   * na kratce wskaźnika — liczony z tej samej tablicy PAPI_ANGLES.
+   * Powód przeniesienia, a nie odwrotnie: PAPI ma świecić również na
+   * lotniskach, które nie są celem lotu, i nie może gasnąć razem ze
+   * wskaźnikiem ILS (klawisz I -> setVisible(false) -> root.visible = false). */
 
   /* --- bramki ścieżki --- */
   const planeGeo = new THREE.PlaneGeometry(1, 1);
@@ -479,12 +482,43 @@ export function createApproach(scene) {
   /*  Geometria podejścia                                             */
   /* ================================================================ */
 
-  /** Opis progu pasa dla końca `t` (-1 lub +1). */
+  /**
+   * Opis progu pasa dla końca `t` (-1 lub +1).
+   * Wektory kierunkowe trzymamy w obiekcie, żeby ocena drugiego progu w pętli
+   * nie musiała nic alokować ani przeliczać.
+   */
   function makeThreshold(ap, t) {
     const p = runwayPoint(ap, t);
     // Próg przy t = -1 przelatujemy lecąc kursem pasa; przy t = +1 kursem + 180.
     const course = norm360(t < 0 ? ap.heading : ap.heading + 180);
-    return { x: p.x, y: ap.elevation, z: p.z, course, label: runwayLabel(course), t };
+    const d = headingToVector(course);
+    const r = headingToVector(course + 90);
+    return {
+      x: p.x,
+      y: ap.elevation,
+      z: p.z,
+      course,
+      label: runwayLabel(course),
+      t,
+      dirX: d.x,
+      dirZ: d.z,
+      rightX: r.x,
+      rightZ: r.z,
+    };
+  }
+
+  /** Oba progi aktywnego lotniska — liczone raz na setTarget(). */
+  let thresholdPair = null;
+
+  function buildPair(ap) {
+    thresholdPair = [makeThreshold(ap, -1), makeThreshold(ap, 1)];
+    return thresholdPair;
+  }
+
+  /** Próg przeciwny do aktywnego. */
+  function otherThreshold() {
+    if (!thresholdPair || !threshold) return null;
+    return thresholdPair[0].t === threshold.t ? thresholdPair[1] : thresholdPair[0];
   }
 
   /** Przeliczenie wektorów kierunkowych i rozstawienie obiektów 3D. */
@@ -492,12 +526,10 @@ export function createApproach(scene) {
     threshold = th;
     if (!th) return;
 
-    const d = headingToVector(th.course);
-    dir.x = d.x;
-    dir.z = d.z;
-    const r = headingToVector(th.course + 90);
-    right.x = r.x;
-    right.z = r.z;
+    dir.x = th.dirX;
+    dir.z = th.dirZ;
+    right.x = th.rightX;
+    right.z = th.rightZ;
 
     /* --- oś pasa: przerywana linia od progu „w tył", na 15 km --- */
     const segLen = CENTERLINE_LEN / CENTERLINE_SEGMENTS;
@@ -514,18 +546,6 @@ export function createApproach(scene) {
     }
     centerGeo.attributes.position.needsUpdate = true;
     centerGeo.computeBoundingSphere();
-
-    /* --- PAPI: po LEWEJ stronie pasa (world.js stawia swoje po prawej) --- */
-    const w = airport ? airport.runwayWidth : 50;
-    for (let i = 0; i < 4; i++) {
-      // i = 0 najbliżej pasa; rozstaw 11 m, jak w world.js
-      const side = -(w / 2 + 28 + i * 11); // minus = w lewo od kierunku lądowania
-      const px = th.x + dir.x * AIM_OFFSET + right.x * side;
-      const pz = th.z + dir.z * AIM_OFFSET + right.z * side;
-      // 2,1 m nad poziomem lotniska — world.js ma swoje na 1,6 m (brak z-fightingu)
-      papiLights[i].box.position.set(px, th.y + 2.1, pz);
-      papiLights[i].white = null; // wymuszenie odświeżenia koloru
-    }
 
     /* --- bramki na ścieżce 3° --- */
     for (const g of gates) {
@@ -548,8 +568,9 @@ export function createApproach(scene) {
 
   /** Wybór progu bliższego samolotowi. */
   function pickNearestThreshold(ap, x, z) {
-    const a = makeThreshold(ap, -1);
-    const b = makeThreshold(ap, 1);
+    const pair = thresholdPair || buildPair(ap);
+    const a = pair[0];
+    const b = pair[1];
     const da = (x - a.x) * (x - a.x) + (z - a.z) * (z - a.z);
     const db = (x - b.x) * (x - b.x) + (z - b.z) * (z - b.z);
     return da <= db ? a : b;
@@ -748,21 +769,15 @@ export function createApproach(scene) {
   /*  PAPI 3D                                                         */
   /* ================================================================ */
 
+  /**
+   * Podgląd PAPI na wskaźniku. Ten sam wzór i te same progi, z których
+   * world.js zapala lampy przy pasie (import PAPI_ANGLES w obie strony
+   * niemożliwy — tablica mieszka tutaj, world.js ją importuje).
+   */
   function updatePapi() {
     const angle = state.glideslopeAngle;
     for (let i = 0; i < 4; i++) {
-      const white = angle > PAPI_ANGLES[i];
-      state.papiLights[i] = white ? 'white' : 'red';
-      const light = papiLights[i];
-      if (light.white === white) continue;
-      light.white = white;
-      if (white) {
-        light.mat.color.setHex(0xffffff);
-        light.spriteMat.color.setHex(0xffffff);
-      } else {
-        light.mat.color.setHex(0xff3322);
-        light.spriteMat.color.setHex(0xff4433);
-      }
+      state.papiLights[i] = angle > PAPI_ANGLES[i] ? 'white' : 'red';
     }
   }
 
@@ -930,13 +945,7 @@ export function createApproach(scene) {
 
     centerGeo.dispose();
     centerMat.dispose();
-    papiGeo.dispose();
     gateGeo.dispose();
-    for (const l of papiLights) {
-      l.mat.dispose();
-      l.spriteMat.dispose();
-    }
-    if (glowTex) glowTex.dispose();
     for (const k of Object.keys(gateMats)) gateMats[k].dispose();
 
     if (dom && dom.wrap && dom.wrap.parentNode) dom.wrap.parentNode.removeChild(dom.wrap);
