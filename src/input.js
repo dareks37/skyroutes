@@ -437,6 +437,7 @@ export function createInput() {
     else if (act === 'gear') actions.gear = true;
     else if (act === 'flaps') actions.flaps = true;
     else if (act === 'view') actions.view = true;
+    else if (act === 'pause') actions.pause = true;
   }
 
   function releaseAct(act) {
@@ -583,6 +584,9 @@ export function createInput() {
   if (btnsEl) {
     spoilerBtn = ensureTouchButton('spoilers', 'SPOIL');
     ensureTouchButton('reverse', 'REW');
+    // Bez tego na telefonie nie da się wyjść do menu — klawisz Esc jest
+    // niedostępny, a pauza to jedyna droga powrotu.
+    ensureTouchButton('pause', 'PAUZA');
     paintSpoilers();
 
     // Zapytanie idzie PO dołożeniu przycisków, więc nowe dostają ten sam

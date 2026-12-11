@@ -700,7 +700,9 @@ export function buildAircraftModel(spec) {
      kończyła się DOKŁADNIE na końcu kadłuba — bryła nie wystaje poza
      body.length, z którego physics.js liczy punkt „ogon". */
   const H = spec.hstab;
-  const hstabZ = half - H.rootChord;
+  // u A380 i B737 krawędź spływu statecznika jest skośna DO TYŁU
+  // (sweep + tipChord > rootChord), więc o wysunięciu decyduje końcówka.
+  const hstabZ = half - Math.max(H.rootChord, H.sweep + H.tipChord);
   const hstabT = Math.max(0.3, H.rootChord * 0.08);
   const hstab = buildPlanform(
     { span: H.span, rootChord: H.rootChord, tipChord: H.tipChord, sweep: H.sweep, thickness: hstabT },
