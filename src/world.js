@@ -1765,13 +1765,15 @@ function makeParkedAircraftGeometry() {
  * 3 drawcalle na całą mapę (ok. 0,4 na lotnisko), a nie 3 na lotnisko.
  *
  * @param {{fence: Array, vehicles: Array, aircraft: Array}} props pozycje w układzie ŚWIATA
+ * @returns {{meshes: THREE.InstancedMesh[], byKey: Object}} lista do sceny i dostęp po kluczu listy
  */
 function buildAirportProps(props, shared) {
   const meshes = [];
+  const byKey = {};
   const dummy = new THREE.Object3D();
   const color = new THREE.Color();
 
-  const fill = (geo, material, list, name) => {
+  const fill = (geo, material, list, name, key) => {
     if (!list.length) return;
     const mesh = new THREE.InstancedMesh(geo, material, list.length);
     mesh.name = name;
@@ -1786,17 +1788,46 @@ function buildAirportProps(props, shared) {
     });
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    // kopia wyjściowych macierzy — LOD zeruje skalę instancji odległych lotnisk
+    // i musi mieć z czego je odtworzyć (patrz setPropsVisible w createWorld)
+    mesh.userData.lodBase = mesh.instanceMatrix.array.slice();
     meshes.push(mesh);
+    byKey[key] = mesh;
   };
 
-  fill(new THREE.BoxGeometry(1, 1, 1), shared.matFence, props.fence, 'airportFence');
-  fill(new THREE.BoxGeometry(1, 1, 1), shared.matVehicle, props.vehicles, 'airportVehicles');
-  fill(makeParkedAircraftGeometry(), shared.matParked, props.aircraft, 'airportAircraft');
+  fill(new THREE.BoxGeometry(1, 1, 1), shared.matFence, props.fence, 'airportFence', 'fence');
+  fill(new THREE.BoxGeometry(1, 1, 1), shared.matVehicle, props.vehicles, 'airportVehicles', 'vehicles');
+  fill(makeParkedAircraftGeometry(), shared.matParked, props.aircraft, 'airportAircraft', 'aircraft');
   // niebieskie światła krawędziowe dróg kołowania i znaki przed pasem:
   // dwa drawcalle na CAŁĄ mapę, nie dwa na lotnisko
-  fill(shared.geoLightBox, shared.matLights, props.taxiLights, 'taxiwayLights');
-  fill(makeTaxiSignGeometry(), shared.matTaxiMark, props.taxiSigns, 'taxiwaySigns');
-  return meshes;
+  fill(shared.geoLightBox, shared.matLights, props.taxiLights, 'taxiwayLights', 'taxiLights');
+  fill(makeTaxiSignGeometry(), shared.matTaxiMark, props.taxiSigns, 'taxiwaySigns', 'taxiSigns');
+  return { meshes, byKey };
+}
+
+/**
+ * Rozdziela meshe lotniska na trzy koszyki LOD. Klasyfikacja idzie po NAZWACH
+ * nadanych przy budowie, więc buildAirport nie musi o LOD wiedzieć.
+ *
+ * Grupa lotniska (`ap.id`) NIGDY nie jest chowana — szuka jej po nazwie
+ * weather.js, a w środku siedzi słup celu, który ma świecić z całej mapy.
+ */
+function airportLodBuckets(grp) {
+  const near = []; // tylko z bliska
+  const mid = []; // z bliska i ze średniego dystansu
+  const ranged = []; // jeden bufor, dwie warstwy — przełączane przez drawRange
+  for (const o of grp.children) {
+    if (!o.isMesh && !o.isInstancedMesh) continue;
+    if (LOD_ALWAYS.test(o.name)) continue;
+    if (LOD_MID_MESHES.has(o.name)) {
+      mid.push(o);
+    } else if (o.name === LOD_RANGED_MESH && o.userData.lodMidCount > 0) {
+      ranged.push(o);
+    } else {
+      near.push(o);
+    }
+  }
+  return { near, mid, ranged };
 }
 
 /**
@@ -3563,12 +3594,13 @@ export function createWorld(scene, options) {
   const softTex = makeCloudTexture();
 
   /* --- współdzielone geometrie i materiały lotnisk ---
-   * JEDEN komplet na całą mapę. Siedem portów ma więc siedem tekstur pasa
-   * (każdy ma własne numery progów) i ani jednego materiału więcej. */
+   * JEDEN komplet na całą mapę. Nawierzchnie pasów dochodzą do tego po jednym
+   * materiale na UNIKALNĄ parę numerów progów (patrz runwayMaterial), czyli
+   * 8 zamiast 10 — i tyle samo tekstur. */
   const shared = {
     /* Materiały nawierzchni pasów, po jednym na komplet numerów progów.
-     * BRAK TEJ LINII WYWRACAŁ CAŁĄ GRĘ: runwayMaterial() czyta
-     * `shared.runwayMats.get(...)` już przy pierwszym lotnisku, więc
+     * BRAK TEJ LINII WYWRACAŁ CAŁĄ GRĘ (wydanie v1.0.0): runwayMaterial()
+     * czyta `shared.runwayMats.get(...)` już przy pierwszym lotnisku, więc
      * createWorld rzucał wyjątkiem, zanim menu zdążyło się wypełnić.
      * `vite build` tego nie wykryje — kod musi się WYKONAĆ. */
     runwayMats: new Map(),
@@ -3607,13 +3639,34 @@ export function createWorld(scene, options) {
   const pillars = new Map();
   const windsocks = []; // podręczna lista — żeby nie szukać po nazwie co klatkę
   const apProps = { fence: [], vehicles: [], aircraft: [], taxiLights: [], taxiSigns: [] };
+  /* Opis LOD każdego portu. `props` to zakresy instancji we WSPÓLNYCH pulach —
+   * każde lotnisko dokłada swoje drobiazgi jednym ciągiem, więc wystarczy
+   * zapamiętać indeks początkowy i długość. */
+  const lodAirports = [];
   for (const ap of AIRPORTS) {
+    const from = {};
+    for (const key of LOD_PROP_KEYS) from[key] = apProps[key].length;
     const built = buildAirport(ap, shared, apProps);
     root.add(built.group);
     pillars.set(ap.id, built.pillar);
     windsocks.push({ mesh: built.windsock, phase: ap.x * 0.0001 });
+
+    const propRanges = {};
+    for (const key of LOD_PROP_KEYS) propRanges[key] = [from[key], apProps[key].length - from[key]];
+    const buckets = airportLodBuckets(built.group);
+    lodAirports.push({
+      x: ap.x,
+      y: ap.elevation,
+      z: ap.z,
+      near: buckets.near,
+      mid: buckets.mid,
+      ranged: buckets.ranged,
+      props: propRanges,
+      level: -1, // -1 = jeszcze nie ustawiony, pierwszy przelicznik wymusi zapis
+    });
   }
-  for (const mesh of buildAirportProps(apProps, shared)) root.add(mesh);
+  const airportProps = buildAirportProps(apProps, shared);
+  for (const mesh of airportProps.meshes) root.add(mesh);
 
   /* --- PAPI: jeden zestaw na próg, wspólny dla wszystkich lotnisk --- */
   const papi = buildPapi(shared, softTex);
@@ -3661,6 +3714,104 @@ export function createWorld(scene, options) {
     destinationId = id ?? null;
     for (const [apId, pillar] of pillars) {
       pillar.visible = apId === destinationId;
+    }
+  }
+
+  /* ---------------- LOD lotnisk ----------------
+   *
+   * Żadnej budowy ani zwalniania geometrii w locie: wszystko stoi w scenie od
+   * startu, a poziom szczegółowości to wyłącznie `visible`, `setDrawRange`
+   * i wyzerowana skala instancji. Liczba obiektów w scenie jest stała.
+   *
+   * Lotnisko startowe i docelowe NIE mają żadnej taryfy ulgowej — i nie
+   * potrzebują jej, bo gracz startuje z jednego i ląduje na drugim, więc przy
+   * obu i tak jest bliżej niż 15 km. Jedyny wyjątek od reguły odległości to
+   * słup światła nad celem (`pillar`), który z definicji ma być widoczny
+   * z drugiego końca mapy — dlatego LOD go w ogóle nie dotyka.
+   */
+
+  let lodTimer = LOD_INTERVAL; // pierwsze update() przelicza od razu
+
+  /**
+   * Wspólne pule instancji (ogrodzenie, pojazdy, samoloty, światła i znaki dróg
+   * kołowania) są jedną siatką na CAŁĄ mapę, więc `visible` nie rozdziela ich
+   * per lotnisko. Zerujemy skalę instancji dalekiego portu zamiast kombinować
+   * z `setDrawRange`, bo:
+   *   • drawRange na InstancedMesh nie wycina instancji, tylko indeksy
+   *     geometrii — kroi każdy egzemplarz tak samo. Liczbą instancji (`count`)
+   *     da się obciąć wyłącznie KOŃCÓWKĘ bufora, a widoczne porty są dowolnym
+   *     podzbiorem, nie prefiksem;
+   *   • rozbicie puli na siedem zakresów to siedem InstancedMesh, czyli te
+   *     +5 drawcalli na lotnisko, których cała ta pula miała uniknąć;
+   *   • zerowa skala daje trójkąty o zerowym polu — odpadają przed
+   *     rasteryzacją, a to one kosztują przy 764 słupkach rozsianych po ekranie.
+   * Zapis idzie tylko w zakres danego lotniska (addUpdateRange), więc na GPU
+   * jedzie kilka kB, nie cały bufor — i tylko w klatce zmiany poziomu.
+   */
+  function setPropsVisible(ranges, on) {
+    for (const key of LOD_PROP_KEYS) {
+      const mesh = airportProps.byKey[key];
+      const range = ranges[key];
+      if (!mesh || !range || !range[1]) continue;
+      const from = range[0] * 16;
+      const len = range[1] * 16;
+      const arr = mesh.instanceMatrix.array;
+      if (on) {
+        arr.set(mesh.userData.lodBase.subarray(from, from + len), from);
+      } else {
+        // zerujemy obrót i skalę, zostawiamy przesunięcie (elementy 12..14)
+        // i jedynkę w [15] — instancja kurczy się do punktu w swoim miejscu,
+        // a nie do zdegenerowanej macierzy z w = 0
+        for (let i = from; i < from + len; i += 16) {
+          for (let k = 0; k < 12; k++) arr[i + k] = 0;
+        }
+      }
+      mesh.instanceMatrix.addUpdateRange(from, len);
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+
+  /** Ustawia poziom 0 (bliski) / 1 (średni) / 2 (daleki) na jednym lotnisku. */
+  function applyLodLevel(a, level) {
+    if (a.level === level) return false;
+    const nearOn = level === 0;
+    const midOn = level <= 1;
+    for (const o of a.near) o.visible = nearOn;
+    for (const o of a.mid) o.visible = midOn;
+    for (const o of a.ranged) {
+      o.visible = midOn;
+      // Infinity = domyślny zakres three, czyli „rysuj cały bufor"
+      o.geometry.setDrawRange(0, nearOn ? Infinity : o.userData.lodMidCount);
+    }
+    setPropsVisible(a.props, nearOn);
+    a.level = level;
+    return true;
+  }
+
+  /**
+   * Poziom z odległości, z histerezą: próg wyłączenia leży 10 % dalej niż
+   * próg włączenia, więc lot dokładnie po granicy nie powoduje mrugania —
+   * żeby przeskoczyć z powrotem, trzeba pokonać 1,5 km (przy 250 m/s to 6 s).
+   */
+  function lodLevelFor(d, current) {
+    if (current <= 0) {
+      if (d <= LOD_NEAR_OFF) return 0;
+      return d > LOD_MID_OFF ? 2 : 1;
+    }
+    if (current === 1) {
+      if (d < LOD_NEAR_ON) return 0;
+      return d > LOD_MID_OFF ? 2 : 1;
+    }
+    if (d >= LOD_MID_ON) return 2;
+    return d < LOD_NEAR_ON ? 0 : 1;
+  }
+
+  function updateLod(camX, camY, camZ) {
+    for (const a of lodAirports) {
+      const dx = camX - a.x;
+      const dy = camY - a.y;
+      const dz = camZ - a.z;
+      applyLodLevel(a, lodLevelFor(Math.sqrt(dx * dx + dy * dy + dz * dz), a.level));
     }
   }
 
@@ -3714,6 +3865,16 @@ export function createWorld(scene, options) {
 
     // --- roślinność: doładowanie kafli wokół obserwatora ---
     vegetation.update(camX, camZ);
+
+    /* --- LOD lotnisk: kilka razy na sekundę, nie co klatkę ---
+     * Przeliczenie to 7 pierwiastków i porównania — ale sam fakt, że idzie
+     * 4 razy na sekundę zamiast 60, zdejmuje z pętli 93 % tej roboty, a przy
+     * 1,5 km histerezy różnica w momencie przełączenia jest nie do zauważenia. */
+    lodTimer += step;
+    if (lodTimer >= LOD_INTERVAL) {
+      lodTimer = 0;
+      updateLod(camX, camY, camZ);
+    }
 
     /* --- PAPI ---
      * Kolor liczymy z pozycji SAMOLOTU (to jego ścieżka schodzenia jest
