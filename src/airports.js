@@ -25,6 +25,52 @@
  * ELEWACJA: `elevation` to wysokość TERENU w punkcie ARP wg numerycznego modelu
  * terenu GUGiK, a nie elewacja lotniska z AIP (ta ostatnia to najwyższy punkt
  * pola wzlotów i pas zawisłby 6-12 m nad gruntem).
+ *
+ * ──────────────────────────────────────────────────────────────────────────
+ * TABLICA `runways` — pełny opis WSZYSTKICH dróg startowych każdego lotniska
+ * (dodatek do pól heading / runwayDesignators / runwayLength / runwayWidth /
+ * primaryRunway, które zostają bez zmian, bo stoją na nich inne moduły).
+ *
+ * Pola:
+ *   designators — oznaczenia obu końców, MAGNETYCZNE, tak jak w AIP AD 2.12.
+ *                 KOLEJNOŚĆ JEST ZNACZĄCA: człon PO UKOŚNIKU to ten koniec,
+ *                 którego kurs podaje pole `heading`. Dla pasów głównych
+ *                 kolejność dobrano tak, żeby po ukośniku stał kierunek
+ *                 preferowany (ten z pola `primaryRunway`) — dlatego EPSY ma
+ *                 tu '19/01', a EPMO '26/08', odwrotnie niż w AIP i odwrotnie
+ *                 niż w polu `runwayDesignators`. Dzięki temu `heading` pasa
+ *                 głównego jest zawsze równy polu `heading` lotniska.
+ *   heading     — kurs RZECZYWISTY (TRUE/GEO) wprost z AIP AD 2.12, nie magnetyczny.
+ *   length/width— metry, z AIP AD 2.12 (kolumna "Wymiary RWY").
+ *   primary     — dokładnie jeden pas na lotnisko ma true.
+ *   offsetX/Z   — przesunięcie ŚRODKA pasa względem punktu odniesienia lotniska
+ *                 (lat/lon powyżej), w metrach, +X = wschód, +Z = południe.
+ *                 Policzone ze środka odcinka między współrzędnymi progów
+ *                 z AIP (dla pasów z progiem przesuniętym — między końcami
+ *                 NAWIERZCHNI, nie DTHR). SKALA 1:1 — to geometria wewnątrz
+ *                 lotniska, więc NIE dzielimy przez 3 jak pozycji x/z.
+ *                 Przeliczenie stopni na metry lokalnie dla szerokości danego
+ *                 lotniska (elipsoida WGS84), a nie stałymi z projekcji mapy.
+ *   surface     — 'asfalt' | 'beton' | 'trawa'. AIP w większości podaje mieszane
+ *                 "CONC/ASPH"; rozstrzygnięcie wg klasyfikacji OurAirports
+ *                 (ASP -> asfalt, CON -> beton).
+ *   ils         — czy na pasie jest ILS (choćby z jednego kierunku), wg AIP AD 2.19.
+ *
+ * ILE PASÓW MA KTÓRE LOTNISKO (sprawdzone w AIP AD 2.12, nie zgadywane):
+ *   EPGD 1, EPPO 1, EPSY 1, EPMO 1  — po jednym pasie,
+ *   EPWA 2 — 15/33 (3690 m) i 11/29 (2800 m),
+ *   EPBY 2 — 08/26 (2500 m, beton) i trawiasta 08L/26R (650 m, tylko
+ *            Aeroklub Bydgoski, VFR w dzień, MTOM 5700 kg),
+ *   EPOK 2 — 13/31 (2500 m, beton) i 08/26 (790 m, asfalt).
+ *
+ * ŹRÓDŁA: AIP Polska (PANSA) eAIP IFR, AIRAC AMDT 10-26 — AD 2.12 (wymiary,
+ * azymuty geograficzne, współrzędne progów) i AD 2.19 (ILS). Dla EPOK, którego
+ * nie ma w eAIP IFR (lotnisko wojskowe), współrzędne progów obu pasów pochodzą
+ * z OurAirports (runways.csv) i są zgodne z OpenStreetMap z dokładnością ~10 m.
+ * Trawiasta EPBY 08L/26R ma w AIP azymuty i wymiary, ale współrzędne progów
+ * "NIL" — jej położenie odczytano z mapy lotniska AD 2 EPBY 2-1 (skala 1:15000)
+ * zgeoreferencjonowanej na progach RWY 08 i 26; kontrola: zmierzona długość
+ * 648 m wobec 650 m z AIP, azymut 86,1° wobec 84,65° z AIP.
  */
 
 export const AIRPORTS = [
@@ -47,6 +93,22 @@ export const AIRPORTS = [
     runwayWidth: 45,
     flatRadius: 3000,
     color: 0x4cc2ff,
+    // Jeden pas. Stary, równoległy pas 11/29 z lat 70. jest dziś drogą
+    // kołowania i AIP nie wymienia go jako drogi startowej.
+    runways: [
+      {
+        designators: '11/29',
+        heading: 292.95, // AIP AD 2.12: RWY 29 = 292,95°GEO
+        length: 2800,
+        width: 45,
+        primary: true,
+        // THR 11 54°22'51,84"N 018°27'07,38"E, THR 29 54°22'16,56"N 018°29'30,18"E
+        offsetX: 375,
+        offsetZ: 148,
+        surface: 'asfalt', // AIP: CONC/ASPH, PCN 75/F/A/W/T; OurAirports: ASP
+        ils: true, // IGDA 110.300 MHz, CAT IIIB na RWY 29
+      },
+    ],
   },
   {
     id: 'EPPO',
@@ -67,6 +129,22 @@ export const AIRPORTS = [
     runwayWidth: 50,
     flatRadius: 2800,
     color: 0x58e08a,
+    // Jeden pas. Trawiasty 02/20 z OurAirports jest oznaczony jako ZAMKNIĘTY
+    // i nie ma go w AIP — pomijamy.
+    runways: [
+      {
+        designators: '10/28',
+        heading: 287.56, // AIP AD 2.12: RWY 28 = 287,56°GEO
+        length: 2504,
+        width: 50,
+        primary: true,
+        // THR 10 52°25'29,85"N 016°48'21,62"E, THR 28 52°25'05,43"N 016°50'27,94"E
+        offsetX: -193,
+        offsetZ: -51,
+        surface: 'asfalt', // AIP: CONC/ASPH, PCN 56/F/B/W/T; OurAirports: ASP
+        ils: true, // POZ 110.300 MHz, CAT II (antena za THR 10, czyli dla RWY 28)
+      },
+    ],
   },
   {
     id: 'EPWA',
@@ -87,6 +165,35 @@ export const AIRPORTS = [
     runwayWidth: 60,
     flatRadius: 3600,
     color: 0xffd24c,
+    // Dwa pasy, krzyżujące się na wschód od ARP (ARP leży na ich przecięciu).
+    runways: [
+      {
+        designators: '15/33',
+        heading: 331.75, // AIP AD 2.12: RWY 33 = 331,75°GEO
+        length: 3690,
+        width: 60,
+        primary: true,
+        // Końce nawierzchni: 52°10'42,86"N 020°57'21,26"E i 52°08'57,71"N 020°58'53,18"E
+        // (THR 33 jest przesunięty o 661 m — do środka pasa bierzemy nawierzchnię).
+        offsetX: 99,
+        offsetZ: 207,
+        surface: 'asfalt', // AIP: ASPH, PCN 82/F/C/X/T, nawierzchnia rowkowana
+        ils: true, // WA 110.300 MHz, CAT IIIA na RWY 33
+      },
+      {
+        designators: '11/29',
+        heading: 294.55, // AIP AD 2.12: RWY 29 = 294,55°GEO
+        length: 2800,
+        width: 50,
+        primary: false,
+        // Końce nawierzchni: 52°10'17,31"N 020°56'48,17"E i 52°09'39,69"N 020°59'02,18"E
+        // (THR 29 przesunięty o 501 m).
+        offsetX: -130,
+        offsetZ: -47,
+        surface: 'asfalt', // AIP: CONC/ASPH, PCN 77/R/A/W/T; OurAirports: ASPH
+        ils: true, // WAS 109.900 MHz, CAT II na RWY 11
+      },
+    ],
   },
   {
     id: 'EPOK',
@@ -107,6 +214,33 @@ export const AIRPORTS = [
     runwayWidth: 60,
     flatRadius: 2600, // mniejszy niż zwykle: EPGD leży zaledwie 7,5 km dalej w skali gry
     color: 0xff6b6b,
+    // Dwa pasy. Brak w eAIP IFR (lotnisko wojskowe) — progi z OurAirports,
+    // potwierdzone geometrią OpenStreetMap (zgodność ~10 m).
+    runways: [
+      {
+        designators: '13/31',
+        heading: 316.15, // z osi progów 54,587799N 18,503799E -> 54,571602N 18,530600E
+        length: 2500,
+        width: 60,
+        primary: true,
+        offsetX: 0, // ARP leży praktycznie na środku pasa (policzone: +0,4 m / -0,7 m)
+        offsetZ: -1,
+        surface: 'beton', // OurAirports: CON, OSM: concrete
+        ils: false, // brak ILS w źródłach jawnych (lotnisko MIL, podejścia PAR/RSP)
+      },
+      {
+        designators: '08/26',
+        heading: 268.22, // z osi progów 54,587333N 18,526722E -> 54,587111N 18,514444E
+        length: 790,
+        width: 30,
+        primary: false,
+        // Krótki pas przy Babich Dołach, ok. 840 m na północ od ARP.
+        offsetX: 219,
+        offsetZ: -838,
+        surface: 'asfalt', // OurAirports: ASP, OSM: asphalt
+        ils: false,
+      },
+    ],
   },
   {
     id: 'EPBY',
@@ -127,6 +261,35 @@ export const AIRPORTS = [
     runwayWidth: 60,
     flatRadius: 2900,
     color: 0xb98cff,
+    // Dwa pasy: betonowy 08/26 i trawiasta DS Aeroklubu Bydgoskiego 08L/26R
+    // na północny zachód od ARP (rejon hangarów WZL nr 2).
+    runways: [
+      {
+        designators: '08/26',
+        heading: 262.06, // AIP AD 2.12: RWY 26 = 262,06°GEO
+        length: 2500,
+        width: 60,
+        primary: true,
+        // THR 08 53°05'42,89"N 017°57'33,07"E, THR 26 53°05'54,09"N 017°59'46,15"E
+        offsetX: -7,
+        offsetZ: -15,
+        surface: 'beton', // AIP: CONC/ASPH, PCN 70/F/B/X/T; OurAirports: CON
+        ils: true, // BYD 109.100 MHz, CAT I na RWY 26
+      },
+      {
+        designators: '08L/26R',
+        heading: 264.66, // AIP AD 2.12: RWY 26R = 264,66°GEO
+        length: 650,
+        width: 100,
+        primary: false,
+        // AIP nie podaje współrzędnych progów (NIL) — środek odczytany z mapy
+        // AD 2 EPBY 2-1 (1:15000), wychodzi 53,1064 N 017,9606 E.
+        offsetX: -1153,
+        offsetZ: -1085,
+        surface: 'trawa', // AIP: GRASS, MTOM 5700 kg, tylko VFR w dzień
+        ils: false,
+      },
+    ],
   },
   {
     id: 'EPSY',
@@ -147,6 +310,23 @@ export const AIRPORTS = [
     runwayWidth: 45,
     flatRadius: 2800,
     color: 0xff8fd0,
+    // Jeden pas.
+    runways: [
+      {
+        // Odwrotna kolejność niż w AIP ('01/19') — po ukośniku musi stać
+        // kierunek preferowany RWY 01, bo to jego kurs trzyma pole `heading`.
+        designators: '19/01',
+        heading: 18.46, // AIP AD 2.12: RWY 01 = 018,46°GEO
+        length: 2500,
+        width: 45,
+        primary: true,
+        // THR 01 53°28'16,36"N 020°55'54,22"E, THR 19 53°29'33,07"N 020°56'37,17"E
+        offsetX: -6,
+        offsetZ: 9,
+        surface: 'beton', // AIP: CONC/ASPH, PCN 63/F/B/X/T; OurAirports: CON
+        ils: true, // SZY 108.100 MHz, CAT II na RWY 01
+      },
+    ],
   },
   {
     id: 'EPMO',
@@ -167,6 +347,23 @@ export const AIRPORTS = [
     runwayWidth: 45,
     flatRadius: 3000,
     color: 0x00e5d0,
+    // Jeden pas.
+    runways: [
+      {
+        // Odwrotna kolejność niż w AIP ('08/26') — po ukośniku musi stać
+        // kierunek preferowany RWY 08, bo to jego kurs trzyma pole `heading`.
+        designators: '26/08',
+        heading: 81.23, // AIP AD 2.12: RWY 08 = 081,23°GEO
+        length: 2500,
+        width: 45,
+        primary: true,
+        // THR 08 52°26'58,24"N 020°38'01,30"E, THR 26 52°27'10,54"N 020°40'12,14"E
+        offsetX: -5,
+        offsetZ: -12,
+        surface: 'asfalt', // AIP: CONC/ASPH, PCN 53; OurAirports: ASP
+        ils: true, // IMDX 108.300 MHz, CAT II na RWY 08
+      },
+    ],
   },
 ];
 

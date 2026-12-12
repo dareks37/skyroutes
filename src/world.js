@@ -441,23 +441,28 @@ function makeSeaDepthTexture(heights, n) {
  * odpowiada długości pasa. Po nałożeniu na geometrię (patrz groundPlane)
  * górny brzeg obrazu (v = 1) leży na progu w kierunku `heading`, a dolny
  * (v = 0) na progu przeciwnym.
+ *
+ * Argumentem jest OPIS POJEDYNCZEGO PASA z airportRunways() — dzięki temu
+ * lotnisko z kilkoma pasami dostaje osobną, poprawnie podpisaną nawierzchnię
+ * dla każdego z nich, a nie siedem kopii tej samej.
+ * @param {{key: string, length: number, width: number, labels: string[]}} rwy
  */
-function makeRunwayTexture(ap) {
+function makeRunwayTexture(rwy) {
   const W = 256;
   const H = 2048;
   const cv = newCanvas(W, H);
   const g = cv.getContext('2d');
 
   // metry -> piksele
-  const mz = (m) => (m * H) / ap.runwayLength;
-  const mx = (m) => (m * W) / ap.runwayWidth;
+  const mz = (m) => (m * H) / rwy.length;
+  const mx = (m) => (m * W) / rwy.width;
 
   // --- asfalt + ziarno ---
   g.fillStyle = '#2f3337';
   g.fillRect(0, 0, W, H);
   // ziarno z identyfikatora lotniska — ale tak, żeby pusty/nietypowy id
   // nie dał NaN (makeRng(NaN) zwraca same NaN-y i ziarno asfaltu znika)
-  const idSeed = String(ap.id || '')
+  const idSeed = String(rwy.key || '')
     .split('')
     .reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7);
   const rng = makeRng(0xa5f0 + idSeed);
@@ -526,9 +531,9 @@ function makeRunwayTexture(ap) {
     g.restore();
   };
   // dół obrazu (v = 0) = próg, na który podchodzi się lecąc kursem `heading`
-  drawNumber(runwayLabel(ap.heading), H - thrLen - mz(90), false);
+  drawNumber(rwy.labels[0], H - thrLen - mz(90), false);
   // góra obrazu (v = 1) = próg przeciwny, numer obrócony o 180°
-  drawNumber(runwayLabel(ap.heading + 180), thrLen + mz(90), true);
+  drawNumber(rwy.labels[1], thrLen + mz(90), true);
 
   const tex = new THREE.CanvasTexture(cv);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -957,153 +962,1115 @@ function buildHorizonSkirt(heights, n) {
 /* ------------------------------------------------------------------ */
 
 /**
+ * JAK JEST ZBUDOWANE LOTNISKO (i dlaczego akurat tak).
+ *
+ * Port lotniczy to kilkadziesiąt brył, ale telefon liczy DRAWCALLE, nie bryły.
+ * Dlatego:
+ *   • wszystko, co stoi nieruchomo i ma wspólny materiał, trafia do JEDNEGO
+ *     scalonego mesha (makeBatch + mergeParts) — terminal, rękawy, hangary,
+ *     wieża i zadaszenia to razem trzy–cztery drawcalle, nie trzydzieści;
+ *   • wszystko, co powtarza się na WIELU lotniskach (słupki ogrodzenia,
+ *     pojazdy obsługi, zaparkowane samoloty), trafia do jednego InstancedMesh
+ *     na CAŁĄ mapę (buildAirportProps) — siedem lotnisk to nadal 3 drawcalle;
+ *   • materiały i tekstury nawierzchni są wspólne (shared) — siedem lotnisk
+ *     nie oznacza siedmiu kompletów materiałów.
+ * Efekt: rozbudowane lotnisko rysuje się TANIEJ niż poprzednia wersja
+ * z pudełkiem terminalu (ok. 12 drawcalli zamiast 20).
+ *
+ * UKŁAD LOKALNY GRUPY: grupa stoi w (ap.x, ap.elevation, ap.z) i jest obrócona
+ * o -ap.heading wokół Y, więc -Z = kierunek kursu, +X = prawa strona kabiny,
+ * +Y = wysokość nad lotniskiem.
+ *   (sprawdzenie: R_y(-h) * (0,0,-1) = (sin h, 0, -cos h) = headingToVector(h))
+ *
+ * UKŁAD ZABUDOWY (s, d): s = wzdłuż osi pasa GŁÓWNEGO w kierunku kursu,
+ * d = w bok, zawsze DODATNIE po stronie terminalu. Którą stroną jest „strona
+ * terminalu", decyduje `side` (wybieramy wolną od pozostałych pasów) i jest
+ * ono wliczone w px()/pz(), więc reszta kodu o lustrze nie musi wiedzieć.
+ *
+ * WIELE PASÓW: jeśli airports.js poda tablicę `ap.runways`, budujemy nawierzchnię
+ * i światła dla KAŻDEGO pasa z tej tablicy. Gdy tablicy nie ma, powstaje
+ * jednoelementowa lista z pól ap.heading / ap.runwayLength / ap.runwayWidth —
+ * czyli dokładnie to, co było dotąd (patrz airportRunways).
+ */
+
+/** Oś obrotu wszystkich brył zabudowy — tylko yaw, nic się nie przewraca. */
+const AP_AXIS_Y = new THREE.Vector3(0, 1, 0);
+
+/* --- skala portu ---------------------------------------------------- */
+/** Pas odniesienia [m]: przy takiej długości współczynnik wielkości = 1.0. */
+const AP_REF_RUNWAY = 2500;
+/** Wykładnik: Warszawa (3690 m) wychodzi ok. 1,9 raza większa od Gdyni (2500 m). */
+const AP_SIZE_POW = 1.7;
+const AP_SIZE_MIN = 0.85;
+const AP_SIZE_MAX = 2.0;
+/**
+ * Ile metrów w bok od osi pasa wolno zabudować. Dalej zaczyna się las
+ * (CLEAR_TREE.side), więc zabudowa poza tą granicą rosłaby wprost w drzewach.
+ * Drugie ograniczenie to ap.flatRadius — poza nim teren przestaje być płaski.
+ */
+const AP_SIDE_LIMIT = CLEAR_TREE.side - 80;
+const AP_FLAT_FRACTION = 0.22;
+
+/* --- wysokości warstw nawierzchni ----------------------------------- */
+/* Każda warstwa MUSI leżeć na innym poziomie: dwie współpłaszczyznowe
+ * powierzchnie to gwarantowane migotanie niezależnie od precyzji bufora.
+ * Pas startowy zostaje na niezmienionym 0.30 — podniesienie zatopiłoby koła
+ * w asfalcie, bo fizyka stawia samolot na terrainHeightMesh, nie na tej siatce. */
+const AP_Y_SKIRT = 0.06;
+const AP_Y_PLAIN = 0.12;
+const AP_Y_APRON = 0.18;
+const AP_Y_TAXI = 0.24;
+const AP_Y_LINK = 0.27;
+const AP_Y_RUNWAY = 0.3;
+
+/* --- rozmiary powtarzalnych elementów ------------------------------- */
+/** Szerokość jednego stanowiska postojowego [m] — mieści B737 / A320. */
+const AP_STAND_WIDTH = 62;
+/** Rozstaw słupków ogrodzenia [m]. Rzadziej = mniej instancji, a linia i tak czytelna. */
+const AP_FENCE_STEP = 75;
+const AP_FENCE_HEIGHT = 2.6;
+/** Bok kafla tekstury drogi kołowania [m] — tyle metrów przypada na jeden powtórzony kafel. */
+const AP_TAXI_TILE = 50;
+/** Szerokość równoległej drogi kołowania [m]. */
+const AP_TAXI_WIDTH = 25;
+/** Odstęp łącznika od krawędzi pasa [m] — róg skośnego łącznika sięga dalej niż jego oś. */
+const AP_LINK_GAP = 13;
+
+/**
+ * Scalanie geometrii w jedną siatkę. Własna, dziesięciolinijkowa wersja zamiast
+ * BufferGeometryUtils: wszystkie nasze bryły są indeksowane i mają dokładnie
+ * trzy atrybuty (position, normal, uv), więc pełny scalacz z addons byłby
+ * 1300 linijkami w paczce za nic.
+ */
+function mergeParts(list) {
+  let vCount = 0;
+  let iCount = 0;
+  for (const g of list) {
+    vCount += g.attributes.position.count;
+    iCount += g.index ? g.index.count : g.attributes.position.count;
+  }
+  const position = new Float32Array(vCount * 3);
+  const normal = new Float32Array(vCount * 3);
+  const uv = new Float32Array(vCount * 2);
+  const index = vCount > 65535 ? new Uint32Array(iCount) : new Uint16Array(iCount);
+
+  let vo = 0;
+  let io = 0;
+  for (const g of list) {
+    const p = g.attributes.position;
+    const n = g.attributes.normal;
+    const t = g.attributes.uv;
+    position.set(p.array.subarray(0, p.count * 3), vo * 3);
+    if (n) normal.set(n.array.subarray(0, n.count * 3), vo * 3);
+    if (t) uv.set(t.array.subarray(0, t.count * 2), vo * 2);
+    if (g.index) {
+      const gi = g.index.array;
+      for (let i = 0; i < gi.length; i++) index[io++] = gi[i] + vo;
+    } else {
+      for (let i = 0; i < p.count; i++) index[io++] = vo + i;
+    }
+    vo += p.count;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(position, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(normal, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.setIndex(new THREE.BufferAttribute(index, 1));
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+/**
+ * Zbiornik brył do scalenia. `add` kopiuje wzorzec (unit box, walec…),
+ * `addOwn` przejmuje geometrię zrobioną na miejscu (np. płytę z własnym UV).
+ * `build` oddaje jeden mesh i zwalnia wszystkie części składowe.
+ */
+function makeBatch() {
+  const parts = [];
+  const mat = new THREE.Matrix4();
+  const quat = new THREE.Quaternion();
+  const pos = new THREE.Vector3();
+  const scl = new THREE.Vector3();
+
+  const place = (geo, x, y, z, ry, sx, sy, sz) => {
+    pos.set(x, y, z);
+    quat.setFromAxisAngle(AP_AXIS_Y, ry || 0);
+    scl.set(sx === undefined ? 1 : sx, sy === undefined ? 1 : sy, sz === undefined ? 1 : sz);
+    geo.applyMatrix4(mat.compose(pos, quat, scl));
+    parts.push(geo);
+  };
+
+  return {
+    add(geo, x, y, z, ry, sx, sy, sz) {
+      place(geo.clone(), x, y, z, ry, sx, sy, sz);
+    },
+    addOwn(geo, x, y, z, ry) {
+      place(geo, x, y, z, ry, 1, 1, 1);
+    },
+    get count() {
+      return parts.length;
+    },
+    build(material, name) {
+      if (!parts.length) return null;
+      const geo = mergeParts(parts);
+      for (const g of parts) g.dispose();
+      parts.length = 0;
+      const mesh = new THREE.Mesh(geo, material);
+      mesh.name = name;
+      return mesh;
+    },
+  };
+}
+
+/** Przeskalowanie UV na miejscu — nawierzchnie tapetujemy powtarzalnym kaflem. */
+function scaleUV(geo, su, sv) {
+  const uv = geo.attributes.uv;
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, uv.getX(i) * su, uv.getY(i) * sv);
+  }
+  uv.needsUpdate = true;
+  return geo;
+}
+
+/**
+ * Lista pasów w jednolitej postaci — JEDYNE miejsce, które wie o `ap.runways`.
+ *
+ * Tablicę `ap.runways` dopisuje do airports.js równoległa praca nad wieloma
+ * pasami; dopóki jej nie ma (albo gdy jest niekompletna), działamy na starych
+ * polach ap.heading / ap.runwayLength / ap.runwayWidth i lotnisko wygląda jak
+ * dotąd. Każde pole jest sprawdzane osobno, więc częściowy wpis też nie boli.
+ */
+function airportRunways(ap) {
+  const num = (v, fallback) => (typeof v === 'number' && isFinite(v) && v > 0 ? v : fallback);
+  const src = Array.isArray(ap.runways) && ap.runways.length ? ap.runways : [null];
+
+  const list = src.map((r, i) => {
+    const raw = r || {};
+    const heading =
+      typeof raw.heading === 'number' && isFinite(raw.heading) ? raw.heading : ap.heading;
+    const designators = raw.designators || (r ? '' : ap.runwayDesignators);
+    return {
+      key: `${ap.id}-${i}`,
+      heading,
+      length: num(raw.length, ap.runwayLength),
+      width: num(raw.width, ap.runwayWidth),
+      offsetX: typeof raw.offsetX === 'number' && isFinite(raw.offsetX) ? raw.offsetX : 0,
+      offsetZ: typeof raw.offsetZ === 'number' && isFinite(raw.offsetZ) ? raw.offsetZ : 0,
+      primary: !!raw.primary,
+      labels: runwayEndLabels(heading, designators),
+    };
+  });
+
+  // pas główny na początek listy: ten z primary, a jak nikt się nie przyznaje —
+  // najdłuższy. Wokół niego ustawiamy całą zabudowę i z niego liczymy skalę portu.
+  let best = 0;
+  for (let i = 1; i < list.length; i++) {
+    const a = list[i];
+    const b = list[best];
+    if ((a.primary && !b.primary) || (a.primary === b.primary && a.length > b.length)) best = i;
+  }
+  if (best > 0) list.unshift(list.splice(best, 1)[0]);
+  return list;
+}
+
+/**
+ * Oznaczenia obu progów pasa. Gdy znamy `designators` („15/33"), przypisujemy
+ * końce po kursie — numer pasa jest MAGNETYCZNY, a `heading` rzeczywisty,
+ * więc arytmetyka z runwayLabel() potrafi się pomylić o jedną dziesiątkę.
+ */
+function runwayEndLabels(heading, designators) {
+  const ends = String(designators || '')
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (ends.length >= 2) {
+    const h = ((heading % 360) + 360) % 360;
+    const diff = (label) => {
+      const deg = (parseInt(label, 10) || 36) * 10;
+      let d = Math.abs((((deg % 360) + 360) % 360) - h);
+      if (d > 180) d = 360 - d;
+      return d;
+    };
+    return diff(ends[0]) <= diff(ends[1]) ? [ends[0], ends[1]] : [ends[1], ends[0]];
+  }
+  return [runwayLabel(heading), runwayLabel(heading + 180)];
+}
+
+/**
+ * Nawierzchnia drogi kołowania: asfalt z żółtą linią osi. Jeden kafel = kwadrat
+ * AP_TAXI_TILE metrów, powtarzany wzdłuż każdego odcinka (UV ustawia spanPave).
+ * Tekstura jest JEDNA dla wszystkich lotnisk.
+ */
+function makeTaxiwayTexture() {
+  const W = 64;
+  const H = 128;
+  const cv = newCanvas(W, H);
+  const g = cv.getContext('2d');
+
+  g.fillStyle = '#34383c';
+  g.fillRect(0, 0, W, H);
+  const rng = makeRng(0x7a81);
+  for (let i = 0; i < 160; i++) {
+    g.fillStyle = rng() > 0.5 ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.06)';
+    g.fillRect(rng() * W, rng() * H, 1 + rng() * 5, 1 + rng() * 5);
+  }
+  // szczeliny dylatacyjne w poprzek
+  g.fillStyle = 'rgba(0,0,0,0.18)';
+  g.fillRect(0, H / 2 - 1, W, 1.5);
+
+  // oś: ciągła żółta linia (ok. 1 m przy 25-metrowej drodze — celowo przesadzona,
+  // bo prawdziwe 15 cm znika już z wysokości kilkudziesięciu metrów)
+  g.fillStyle = '#e8c23a';
+  g.fillRect(W / 2 - 1.5, 0, 3, H);
+
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 8;
+  return tex;
+}
+
+/**
+ * Nawierzchnia płyty postojowej z rysunkiem CZTERECH stanowisk: linia wprowadzająca,
+ * poprzeczka zatrzymania, numer stanowiska i czerwona linia bezpieczeństwa.
+ * Płyta tapetuje tę teksturę wzdłuż rzędu stanowisk (UV ustawia buildAirport),
+ * więc numery idą 1,2,3,4,1,2,3,4… — z powietrza czyta się jak prawdziwy plan płyty,
+ * a kosztuje jedną teksturę na całą mapę zamiast siedmiu.
+ *
+ * Oś pozioma obrazu = GŁĘBOKOŚĆ płyty (0 = droga kołowania, 1 = terminal),
+ * oś pionowa = kolejne stanowiska.
+ */
+function makeApronTexture() {
+  const W = 256;
+  const H = 512; // 4 stanowiska po 128 px
+  const cv = newCanvas(W, H);
+  const g = cv.getContext('2d');
+
+  g.fillStyle = '#63686d';
+  g.fillRect(0, 0, W, H);
+  const rng = makeRng(0x51c3);
+  for (let i = 0; i < 700; i++) {
+    g.fillStyle = rng() > 0.5 ? 'rgba(255,255,255,0.035)' : 'rgba(0,0,0,0.05)';
+    g.fillRect(rng() * W, rng() * H, 2 + rng() * 9, 2 + rng() * 9);
+  }
+  // siatka płyt betonowych
+  g.fillStyle = 'rgba(0,0,0,0.13)';
+  for (let x = 32; x < W; x += 32) g.fillRect(x, 0, 1, H);
+  for (let y = 32; y < H; y += 32) g.fillRect(0, y, W, 1);
+
+  const yellow = '#e8c23a';
+  for (let i = 0; i < 4; i++) {
+    const cy = i * 128 + 64;
+    // linia wprowadzająca na stanowisko
+    g.fillStyle = yellow;
+    g.fillRect(0, cy - 2, 172, 4);
+    // poprzeczka zatrzymania + jej ramiona
+    g.fillRect(168, cy - 26, 5, 52);
+    g.fillRect(150, cy - 14, 4, 28);
+    // numer stanowiska
+    g.save();
+    g.translate(118, cy - 42);
+    g.fillStyle = yellow;
+    g.font = 'bold 34px "Arial Narrow", Arial, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(String(i + 1), 0, 0);
+    g.restore();
+    // granica stanowiska
+    g.fillStyle = 'rgba(232,194,58,0.55)';
+    g.fillRect(0, i * 128 + 1, 190, 2);
+  }
+  // czerwona linia bezpieczeństwa przed terminalem
+  g.fillStyle = '#c0392b';
+  g.fillRect(205, 0, 4, H);
+
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 8;
+  return tex;
+}
+
+/**
+ * Zaparkowany samolot — PROSTA bryła (ok. 160 trójkątów), nie buildAircraftModel.
+ * Model gracza ma kilka tysięcy trójkątów i własne materiały; dwadzieścia kopii
+ * na siedmiu lotniskach kosztowałoby więcej niż cała reszta portu.
+ * Nos skierowany w +Z geometrii, koła na y = 0, długość ok. 37 m, rozpiętość 34 m.
+ */
+function makeParkedAircraftGeometry() {
+  const parts = [];
+  const m = new THREE.Matrix4();
+  const put = (geo, x, y, z, rx) => {
+    m.identity();
+    if (rx) m.makeRotationX(rx);
+    m.setPosition(x, y, z);
+    parts.push(geo.applyMatrix4(m));
+  };
+
+  const HALF = Math.PI / 2;
+  put(new THREE.CylinderGeometry(1.9, 1.9, 28, 8), 0, 4.2, -1, HALF); // kadłub
+  put(new THREE.ConeGeometry(1.9, 5, 8), 0, 4.2, 15.5, HALF); // nos
+  put(new THREE.ConeGeometry(1.9, 6, 8), 0, 4.8, -18, -HALF); // stożek ogonowy
+  put(new THREE.BoxGeometry(34, 0.7, 6), 0, 3.4, -2, 0); // skrzydła
+  put(new THREE.BoxGeometry(12, 0.6, 3.5), 0, 5.8, -14.5, 0); // statecznik poziomy
+  put(new THREE.BoxGeometry(0.7, 7, 7), 0, 8.6, -14.8, 0); // statecznik pionowy
+  put(new THREE.CylinderGeometry(1.5, 1.4, 4.6, 8), -6.5, 2.3, 0.5, HALF); // silniki
+  put(new THREE.CylinderGeometry(1.5, 1.4, 4.6, 8), 6.5, 2.3, 0.5, HALF);
+
+  const geo = mergeParts(parts);
+  for (const g of parts) g.dispose();
+  return geo;
+}
+
+/**
+ * Drobiazgi powtarzalne ze WSZYSTKICH lotnisk w trzech InstancedMesh.
+ * Słupki ogrodzenia, pojazdy i zaparkowane samoloty z siedmiu portów to razem
+ * 3 drawcalle na całą mapę (ok. 0,4 na lotnisko), a nie 3 na lotnisko.
+ *
+ * @param {{fence: Array, vehicles: Array, aircraft: Array}} props pozycje w układzie ŚWIATA
+ */
+function buildAirportProps(props, shared) {
+  const meshes = [];
+  const dummy = new THREE.Object3D();
+  const color = new THREE.Color();
+
+  const fill = (geo, material, list, name) => {
+    if (!list.length) return;
+    const mesh = new THREE.InstancedMesh(geo, material, list.length);
+    mesh.name = name;
+    mesh.frustumCulled = false;
+    list.forEach((o, i) => {
+      dummy.position.set(o.x, o.y, o.z);
+      dummy.rotation.set(0, o.ry || 0, 0);
+      dummy.scale.set(o.sx === undefined ? 1 : o.sx, o.sy === undefined ? 1 : o.sy, o.sz === undefined ? 1 : o.sz);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+      mesh.setColorAt(i, color.setHex(o.color === undefined ? 0xffffff : o.color));
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    meshes.push(mesh);
+  };
+
+  fill(new THREE.BoxGeometry(1, 1, 1), shared.matFence, props.fence, 'airportFence');
+  fill(new THREE.BoxGeometry(1, 1, 1), shared.matVehicle, props.vehicles, 'airportVehicles');
+  fill(makeParkedAircraftGeometry(), shared.matParked, props.aircraft, 'airportAircraft');
+  return meshes;
+}
+
+/**
  * Buduje jedną grupę na lotnisko.
  *
- * Grupa jest przesunięta na (ap.x, ap.elevation, ap.z) i obrócona o -heading
- * wokół Y. Dzięki temu w układzie lokalnym:
- *   -Z = kierunek kursu pasa (próg „wylotowy"),
- *   +X = prawa strona widziana z kabiny lecącej kursem `heading`,
- *   +Y = wysokość nad poziomem lotniska.
- * (sprawdzenie: R_y(-h) * (0,0,-1) = (sin h, 0, -cos h) = headingToVector(h))
+ * @param {object} ap    wpis z AIRPORTS
+ * @param {object} shared wspólne geometrie i materiały (patrz createWorld)
+ * @param {object} props  zbiorcze listy instancji (ogrodzenie, pojazdy, samoloty)
  */
-function buildAirport(ap, shared) {
+function buildAirport(ap, shared, props) {
   const grp = new THREE.Group();
   grp.name = ap.id;
   grp.position.set(ap.x, ap.elevation, ap.z);
   grp.rotation.y = -THREE.MathUtils.degToRad(ap.heading);
+  grp.updateMatrix();
 
-  const L = ap.runwayLength;
-  const W = ap.runwayWidth;
-  // (s = wzdłuż kursu, d = w bok) -> lokalne (x, z)
-  const lx = (d) => d;
-  const lz = (s) => -s;
+  const rng = makeRng(
+    0x5e00 +
+      String(ap.id || '')
+        .split('')
+        .reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 11)
+  );
 
-  /* --- obrys: trawa / beton wokół pasa --- */
-  /* Wysokości nawierzchni: każda warstwa MUSI leżeć na innym poziomie.
-   * Droga kołowania i jej łączniki miały dotąd identyczne y = 0.22 i częściowo
-   * się pokrywały — dwie współpłaszczyznowe powierzchnie to gwarantowane
-   * migotanie niezależnie od precyzji bufora. Rozsuwamy je, zostawiając pas
-   * startowy na niezmienionym 0.30 (podniesienie zatopiłoby koła w asfalcie,
-   * bo fizyka stawia samolot na terrainHeightMesh, nie na tej siatce). */
-  const skirt = new THREE.Mesh(groundPlane(W + 220, L + 520), shared.matSkirt);
-  skirt.position.y = 0.08;
+  /* ---------- pasy startowe i ich układy lokalne ---------- */
+  const runways = airportRunways(ap);
+  const h0 = THREE.MathUtils.degToRad(ap.heading);
+  const cosH = Math.cos(h0);
+  const sinH = Math.sin(h0);
+
+  const frames = runways.map((r) => {
+    const dh = THREE.MathUtils.degToRad(r.heading - ap.heading);
+    return {
+      r,
+      dh,
+      // offsety podane są w metrach w układzie ŚWIATA — obracamy je do układu grupy
+      cx: r.offsetX * cosH + r.offsetZ * sinH,
+      cz: -r.offsetX * sinH + r.offsetZ * cosH,
+      fx: Math.sin(dh), // wzdłuż kursu pasa
+      fz: -Math.cos(dh),
+      ex: Math.cos(dh), // w prawo od kursu pasa
+      ez: Math.sin(dh),
+    };
+  });
+
+  const F = frames[0]; // pas główny — wokół niego kręci się cała zabudowa
+  const L = F.r.length;
+  const W = F.r.width;
+
+  /** Punkt (s, d) układu pasa głównego w lokalnych współrzędnych pasa `f`. */
+  const rx = (f, s, d) => f.cx + s * f.fx + d * f.ex;
+  const rz = (f, s, d) => f.cz + s * f.fz + d * f.ez;
+
+  /* ---------- skala portu ---------- */
+  const sizeK = THREE.MathUtils.clamp(
+    Math.pow(L / AP_REF_RUNWAY, AP_SIZE_POW),
+    AP_SIZE_MIN,
+    AP_SIZE_MAX
+  );
+  const latMax = Math.min(AP_SIDE_LIMIT, (ap.flatRadius || 2500) * AP_FLAT_FRACTION);
+
+  const dTaxi = W / 2 + 85; // oś równoległej drogi kołowania
+  const dApron0 = dTaxi + AP_TAXI_WIDTH / 2 + 30; // bliższa krawędź płyty
+  let apronDep = THREE.MathUtils.clamp(150 * Math.pow(sizeK, 0.8), 140, 230);
+  let termDep = THREE.MathUtils.clamp(52 * sizeK, 48, 100);
+  let parkDep = THREE.MathUtils.clamp(58 * sizeK, 55, 110);
+  const GAP_BRIDGE = 10; // pas na rękawy między płytą a terminalem
+  const GAP_ROAD = 26; // droga dojazdowa przed terminalem
+
+  let far = dApron0 + apronDep + GAP_BRIDGE + termDep + GAP_ROAD + parkDep;
+  if (far > latMax) {
+    // port nie mieści się w płaskim terenie — ściskamy głębokości, nie długości
+    const k = Math.max(0.45, (latMax - dApron0) / (far - dApron0));
+    apronDep *= k;
+    termDep *= k;
+    parkDep *= k;
+    far = dApron0 + apronDep + GAP_BRIDGE + termDep + GAP_ROAD + parkDep;
+  }
+
+  const dApron1 = dApron0 + apronDep; // krawędź płyty od strony terminalu
+  const dTermMid = dApron1 + GAP_BRIDGE + termDep / 2;
+  const dParkMid = dApron1 + GAP_BRIDGE + termDep + GAP_ROAD + parkDep / 2;
+
+  /* ---------- gdzie zmieści się port ---------- */
+  /* Zabudowa zajmuje pasmo d od drogi kołowania do parkingu. Przy lotnisku
+   * z kilkoma pasami to pasmo potrafi iść wprost przez drugi pas startowy,
+   * więc najpierw liczymy, które odcinki osi pasa głównego są przez niego
+   * ZAJĘTE, a potem wybieramy stronę i miejsce z najdłuższym wolnym odcinkiem.
+   * Przy jednym pasie nie ma czego blokować: wychodzi strona +1 i środek pasa,
+   * czyli dokładnie to, co było dotąd. */
+  const bandMin = dTaxi - 30;
+  const bandMax = far + 25;
+
+  /** Odcinki osi pasa głównego zajęte przez POZOSTAŁE pasy po stronie `sg`. */
+  const blockedSpans = (sg) => {
+    const spans = [];
+    for (let i = 1; i < frames.length; i++) {
+      const f = frames[i];
+      const half = f.r.length / 2 + 140; // zapas na strefy końcowe
+      const halfW = f.r.width / 2 + 90; // zapas na pobocza i światła
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (let k = -24; k <= 24; k++) {
+        for (const dd of [-halfW, 0, halfW]) {
+          const x = rx(f, (half * k) / 24, dd);
+          const z = rz(f, (half * k) / 24, dd);
+          const s = (x - F.cx) * F.fx + (z - F.cz) * F.fz;
+          const d = ((x - F.cx) * F.ex + (z - F.cz) * F.ez) * sg;
+          if (d < bandMin - 120 || d > bandMax) continue;
+          lo = Math.min(lo, s);
+          hi = Math.max(hi, s);
+        }
+      }
+      if (lo <= hi) spans.push([lo - 60, hi + 60]);
+    }
+    return spans;
+  };
+
+  /** Najdłuższy wolny odcinek osi pasa głównego po stronie `sg`. */
+  const freeRun = (sg) => {
+    const lim = L / 2 - 60;
+    let parts = [[-lim, lim]];
+    for (const span of blockedSpans(sg)) {
+      const next = [];
+      for (const seg of parts) {
+        if (span[1] <= seg[0] || span[0] >= seg[1]) {
+          next.push(seg);
+          continue;
+        }
+        if (span[0] > seg[0]) next.push([seg[0], span[0]]);
+        if (span[1] < seg[1]) next.push([span[1], seg[1]]);
+      }
+      parts = next;
+    }
+    let best = [0, 0];
+    for (const seg of parts) if (seg[1] - seg[0] > best[1] - best[0]) best = seg;
+    return best;
+  };
+
+  let side = 1;
+  let run = freeRun(1);
+  if (frames.length > 1) {
+    const alt = freeRun(-1);
+    if (alt[1] - alt[0] > run[1] - run[0] + 1) {
+      side = -1;
+      run = alt;
+    }
+  }
+  const runLen = run[1] - run[0];
+  const layoutS = (run[0] + run[1]) / 2; // środek zabudowy na osi pasa
+
+  /** Punkt przy pasie: s = wzdłuż kursu od ŚRODKA PASA, d = w bok po stronie portu. */
+  const px = (s, d) => rx(F, s, d * side);
+  const pz = (s, d) => rz(F, s, d * side);
+  /** Punkt zabudowy: s liczone od ŚRODKA PORTU (ten ucieka przed innymi pasami). */
+  const qx = (s, d) => px(layoutS + s, d);
+  const qz = (s, d) => pz(layoutS + s, d);
+  /** Czy kawałek zabudowy [sA, sB] mieści się w wolnym odcinku osi? */
+  const fitsRun = (sA, sB) => layoutS + sA >= run[0] - 1 && layoutS + sB <= run[1] + 1;
+
+  const stands = THREE.MathUtils.clamp(
+    Math.min(Math.round(4 * sizeK), Math.floor((runLen - 150) / AP_STAND_WIDTH)),
+    3,
+    10
+  );
+  const apronLen = stands * AP_STAND_WIDTH;
+  const termLen = apronLen * 0.92;
+  const termH = 15 + 7 * sizeK;
+
+  /* ---------- wspólne wzorce brył (klonowane przez scalacz) ---------- */
+  const unitBox = new THREE.BoxGeometry(1, 1, 1);
+  const unitCyl = new THREE.CylinderGeometry(0.5, 0.5, 1, 10);
+  const unitTube = new THREE.CylinderGeometry(0.5, 0.5, 1, 8, 1, true);
+  // półwalec: oś wzdłuż lokalnego Z, sklepienie do góry (stąd theta od -PI/2)
+  const unitArch = new THREE.CylinderGeometry(0.5, 0.5, 1, 12, 1, true, -Math.PI / 2, Math.PI).rotateX(
+    -Math.PI / 2
+  );
+  const scrap = [unitBox, unitCyl, unitTube, unitArch];
+
+  const bPave = makeBatch(); // drogi kołowania (tekstura z osią)
+  const bPlain = makeBatch(); // beton bez rysunku: parking, place przed hangarami
+  const bBuild = makeBatch(); // ściany budynków
+  const bGlass = makeBatch(); // przeszklenia
+  const bRoof = makeBatch(); // dachy, zadaszenia, łupiny hangarów
+  const bMetal = makeBatch(); // maszty, wrota, przęsła ogrodzenia, rękawy
+
+  /** Prostopadłościan rozpięty między dwoma punktami układu grupy. */
+  const spanBox = (batch, geo, x1, z1, x2, z2, y, width, height) => {
+    const dx = x2 - x1;
+    const dz = z2 - z1;
+    const len = Math.hypot(dx, dz) || 0.01;
+    batch.add(geo, (x1 + x2) / 2, y, (z1 + z2) / 2, Math.atan2(dx, dz), width, height, len);
+  };
+
+  /** Płyta nawierzchni między dwoma punktami, z kaflowaną teksturą. */
+  const spanPave = (batch, x1, z1, x2, z2, y, width, tile) => {
+    const dx = x2 - x1;
+    const dz = z2 - z1;
+    const len = Math.hypot(dx, dz) || 0.01;
+    const geo = groundPlane(width, len);
+    if (tile) scaleUV(geo, width / tile, len / tile);
+    batch.addOwn(geo, (x1 + x2) / 2, y, (z1 + z2) / 2, Math.atan2(dx, dz));
+  };
+
+  /* ---------- 1. trawiaste pole wzlotów ---------- */
+  /* Obrys musi objąć WSZYSTKIE pasy i całą zabudowę — liczymy prostokąt
+   * w układzie (s, d) pasa głównego. */
+  let sMin = -L / 2 - 180;
+  let sMax = L / 2 + 180;
+  let dMin = -(W / 2 + 200);
+  let dMax = far + 40;
+  for (let i = 1; i < frames.length; i++) {
+    const f = frames[i];
+    const half = f.r.length / 2;
+    const halfW = f.r.width / 2 + 60;
+    for (const ss of [-half - 120, half + 120]) {
+      for (const dd of [-halfW, halfW]) {
+        const x = rx(f, ss, dd);
+        const z = rz(f, ss, dd);
+        const s = (x - F.cx) * F.fx + (z - F.cz) * F.fz;
+        const d = ((x - F.cx) * F.ex + (z - F.cz) * F.ez) * side;
+        sMin = Math.min(sMin, s);
+        sMax = Math.max(sMax, s);
+        dMin = Math.min(dMin, d);
+        dMax = Math.max(dMax, d);
+      }
+    }
+  }
+  const skirt = new THREE.Mesh(groundPlane(dMax - dMin, sMax - sMin), shared.matSkirt);
+  skirt.name = 'skirt';
+  {
+    const cs = (sMin + sMax) / 2;
+    const cd = (dMin + dMax) / 2;
+    skirt.position.set(px(cs, cd), AP_Y_SKIRT, pz(cs, cd));
+    skirt.rotation.y = Math.atan2(px(1, 0) - px(0, 0), pz(1, 0) - pz(0, 0));
+  }
   grp.add(skirt);
 
-  /* --- nawierzchnia pasa --- */
-  const runwayTex = makeRunwayTexture(ap);
-  const runwayMat = new THREE.MeshLambertMaterial({ map: runwayTex });
-  const runway = new THREE.Mesh(groundPlane(W, L), runwayMat);
-  runway.position.y = 0.3; // nad terenem, żeby nie było z-fightingu
-  runway.name = 'runway';
-  grp.add(runway);
+  /* ---------- 2. nawierzchnie pasów ---------- */
+  frames.forEach((f, i) => {
+    const tex = makeRunwayTexture(f.r);
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const mesh = new THREE.Mesh(groundPlane(f.r.width, f.r.length), mat);
+    mesh.position.set(f.cx, AP_Y_RUNWAY, f.cz);
+    mesh.rotation.y = -f.dh;
+    mesh.name = i === 0 ? 'runway' : `runway${i}`;
+    grp.add(mesh);
+  });
 
-  /* --- droga kołowania + płyta postojowa --- */
-  const taxi = new THREE.Mesh(groundPlane(45, L * 0.72), shared.matConcrete);
-  taxi.position.set(lx(W / 2 + 95), 0.16, lz(0));
-  grp.add(taxi);
+  /* ---------- 3. sieć dróg kołowania ---------- */
+  /* Równoległa droga wzdłuż pasa + łączniki pod kątem do progów i do płyty.
+   * Łączniki zatrzymują się tuż przy KRAWĘDZI pasa i nie wchodzą na niego:
+   * dwie nawierzchnie jedna na drugiej to migotanie (dzieli je 3 cm), a fizyka
+   * i tak zna wyłącznie wysokość terenu. Zapas AP_LINK_GAP bierze pod uwagę,
+   * że skośny łącznik jest szeroki i jego róg sięga dalej niż oś. Droga równoległa trzyma się wolnego odcinka
+   * osi, żeby nie przeciąć drugiego pasa startowego. */
+  const tA = Math.max(run[0] + 20, -L * 0.46);
+  const tB = Math.min(run[1] - 20, L * 0.46);
+  spanPave(bPave, px(tA, dTaxi), pz(tA, dTaxi), px(tB, dTaxi), pz(tB, dTaxi), AP_Y_TAXI, AP_TAXI_WIDTH, AP_TAXI_TILE);
 
-  const apron = new THREE.Mesh(groundPlane(260, 460), shared.matConcrete);
-  apron.position.set(lx(W / 2 + 250), 0.22, lz(0));
-  grp.add(apron);
-
-  for (const s of [L * 0.3, -L * 0.3]) {
-    const link = new THREE.Mesh(groundPlane(190, 42), shared.matConcrete);
-    link.position.set(lx(W / 2 + 50), 0.26, lz(s));
-    grp.add(link);
+  // łączniki: dwa skośne na końcach drogi równoległej, dwa proste przy płycie
+  const links = [
+    [tA + 40, Math.min(tA + 190, tB)],
+    [tB - 40, Math.max(tB - 190, tA)],
+    [layoutS - apronLen * 0.42, layoutS - apronLen * 0.42],
+    [layoutS + apronLen * 0.42, layoutS + apronLen * 0.42],
+  ];
+  for (const [sTaxi, sRwy] of links) {
+    spanPave(
+      bPave,
+      px(sRwy, W / 2 + AP_LINK_GAP),
+      pz(sRwy, W / 2 + AP_LINK_GAP),
+      px(sTaxi, dTaxi + AP_TAXI_WIDTH / 2),
+      pz(sTaxi, dTaxi + AP_TAXI_WIDTH / 2),
+      AP_Y_LINK,
+      22,
+      AP_TAXI_TILE
+    );
   }
 
-  /* --- terminal --- */
-  const terminalX = lx(W / 2 + 430);
-  const hall = new THREE.Mesh(new THREE.BoxGeometry(95, 26, 280), shared.matBuilding);
-  hall.position.set(terminalX, 13, lz(0));
-  grp.add(hall);
-
-  const hallGlass = new THREE.Mesh(new THREE.BoxGeometry(97, 7, 272), shared.matGlass);
-  hallGlass.position.set(terminalX, 16, lz(0));
-  grp.add(hallGlass);
-
-  for (const s of [190, -190]) {
-    const wingBld = new THREE.Mesh(new THREE.BoxGeometry(62, 16, 110), shared.matBuilding);
-    wingBld.position.set(terminalX - 10, 8, lz(s));
-    grp.add(wingBld);
-
-    const wingGlass = new THREE.Mesh(new THREE.BoxGeometry(64, 4, 104), shared.matGlass);
-    wingGlass.position.set(terminalX - 10, 10, lz(s));
-    grp.add(wingGlass);
+  // droga kołowania wzdłuż płyty (dojazd do stanowisk) i dwa wjazdy na nią
+  const dLane = dApron0 - 16;
+  spanPave(
+    bPave,
+    qx(-apronLen / 2 - 60, dLane),
+    qz(-apronLen / 2 - 60, dLane),
+    qx(apronLen / 2 + 60, dLane),
+    qz(apronLen / 2 + 60, dLane),
+    AP_Y_TAXI,
+    24,
+    AP_TAXI_TILE
+  );
+  for (const s of [-apronLen * 0.42, apronLen * 0.42]) {
+    spanPave(bPave, qx(s, dTaxi), qz(s, dTaxi), qx(s, dLane), qz(s, dLane), AP_Y_LINK, 22, AP_TAXI_TILE);
   }
 
-  /* --- wieża kontroli lotów --- */
-  const towerX = lx(W / 2 + 330);
-  const towerZ = lz(-230);
-  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(7, 9.5, 58, 12), shared.matBuilding);
-  shaft.position.set(towerX, 29, towerZ);
-  grp.add(shaft);
+  /* ---------- 4. płyta postojowa ---------- */
+  {
+    const dMid = (dApron0 + dApron1) / 2;
+    const geo = groundPlane(apronDep, apronLen);
+    scaleUV(geo, 1, stands / 4);
+    const x1 = qx(-apronLen / 2, dMid);
+    const z1 = qz(-apronLen / 2, dMid);
+    const x2 = qx(apronLen / 2, dMid);
+    const z2 = qz(apronLen / 2, dMid);
+    let ry = Math.atan2(x2 - x1, z2 - z1);
+    // u tekstury ma rosnąć w stronę TERMINALU (tam jest poprzeczka zatrzymania);
+    // lokalny +X płyty to (cos ry, -sin ry) — jeśli celuje w drugą stronę,
+    // obracamy płytę o 180° (obrót, nie lustro: cyfry nie wyjdą odbite)
+    const dirX = qx(0, 1) - qx(0, 0);
+    const dirZ = qz(0, 1) - qz(0, 0);
+    if (Math.cos(ry) * dirX - Math.sin(ry) * dirZ < 0) ry += Math.PI;
+    const apron = new THREE.Mesh(geo, shared.matApron);
+    apron.name = 'pavementApron';
+    apron.position.set((x1 + x2) / 2, AP_Y_APRON, (z1 + z2) / 2);
+    apron.rotation.y = ry;
+    grp.add(apron);
+  }
 
-  const cab = new THREE.Mesh(new THREE.CylinderGeometry(14, 11, 11, 12), shared.matGlass);
-  cab.position.set(towerX, 63, towerZ);
-  grp.add(cab);
+  /* ---------- 5. terminal z rękawami ---------- */
+  const dTermFront = dTermMid - termDep / 2;
+  // hala główna
+  spanBox(
+    bBuild,
+    unitBox,
+    qx(-termLen / 2, dTermMid),
+    qz(-termLen / 2, dTermMid),
+    qx(termLen / 2, dTermMid),
+    qz(termLen / 2, dTermMid),
+    termH / 2,
+    termDep,
+    termH
+  );
+  // pas przeszklenia od strony płyty i dach
+  spanBox(
+    bGlass,
+    unitBox,
+    qx(-termLen / 2, dTermFront - 0.4),
+    qz(-termLen / 2, dTermFront - 0.4),
+    qx(termLen / 2, dTermFront - 0.4),
+    qz(termLen / 2, dTermFront - 0.4),
+    termH * 0.62,
+    1.6,
+    termH * 0.46
+  );
+  spanBox(
+    bGlass,
+    unitBox,
+    qx(-termLen / 2, dTermMid + termDep / 2 + 0.4),
+    qz(-termLen / 2, dTermMid + termDep / 2 + 0.4),
+    qx(termLen / 2, dTermMid + termDep / 2 + 0.4),
+    qz(termLen / 2, dTermMid + termDep / 2 + 0.4),
+    termH * 0.58,
+    1.6,
+    termH * 0.4
+  );
+  spanBox(
+    bRoof,
+    unitBox,
+    qx(-termLen / 2 - 3, dTermMid),
+    qz(-termLen / 2 - 3, dTermMid),
+    qx(termLen / 2 + 3, dTermMid),
+    qz(termLen / 2 + 3, dTermMid),
+    termH + 1,
+    termDep + 6,
+    2.2
+  );
+  // maszynownia na dachu
+  spanBox(
+    bRoof,
+    unitBox,
+    qx(-termLen * 0.18, dTermMid + termDep * 0.2),
+    qz(-termLen * 0.18, dTermMid + termDep * 0.2),
+    qx(termLen * 0.18, dTermMid + termDep * 0.2),
+    qz(termLen * 0.18, dTermMid + termDep * 0.2),
+    termH + 4,
+    termDep * 0.28,
+    4
+  );
 
-  const roof = new THREE.Mesh(new THREE.CylinderGeometry(15, 15, 2, 12), shared.matBuilding);
-  roof.position.set(towerX, 69.5, towerZ);
-  grp.add(roof);
+  // zadaszenie przed wejściem (strona miasta)
+  const canopyD = dTermMid + termDep / 2 + GAP_ROAD * 0.45;
+  spanBox(
+    bRoof,
+    unitBox,
+    qx(-termLen * 0.33, canopyD),
+    qz(-termLen * 0.33, canopyD),
+    qx(termLen * 0.33, canopyD),
+    qz(termLen * 0.33, canopyD),
+    8.4,
+    GAP_ROAD * 0.9,
+    1.2
+  );
+  for (let i = 0; i <= 5; i++) {
+    const s = -termLen * 0.33 + (i * termLen * 0.66) / 5;
+    bMetal.add(unitCyl, qx(s, canopyD + GAP_ROAD * 0.3), 4.2, qz(s, canopyD + GAP_ROAD * 0.3), 0, 0.8, 8.4, 0.8);
+  }
 
-  const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.6, 24, 6), shared.matMetal);
-  antenna.position.set(towerX, 82, towerZ);
-  grp.add(antenna);
+  // skrzydła terminalu (niższe hale po obu końcach)
+  for (const sign of [-1, 1]) {
+    const s = sign * (termLen / 2 + termLen * 0.12);
+    spanBox(
+      bBuild,
+      unitBox,
+      qx(s - termLen * 0.12, dTermMid - termDep * 0.12),
+      qz(s - termLen * 0.12, dTermMid - termDep * 0.12),
+      qx(s + termLen * 0.12, dTermMid - termDep * 0.12),
+      qz(s + termLen * 0.12, dTermMid - termDep * 0.12),
+      termH * 0.33,
+      termDep * 0.78,
+      termH * 0.66
+    );
+  }
+
+  /* --- rękawy: od terminalu do stanowisk --- */
+  const bridgeCount = Math.min(stands, Math.max(2, Math.round(stands * 0.75)));
+  const standS = (i) => -apronLen / 2 + (i + 0.5) * AP_STAND_WIDTH;
+  const dNose = dApron1 - 34; // gdzie zatrzymuje się nos samolotu
+  for (let i = 0; i < bridgeCount; i++) {
+    const s0 = standS(i);
+    const s1 = s0 + (i % 2 === 0 ? 7 : -7); // lekki wachlarz, jak na prawdziwej płycie
+    // rotunda przy terminalu
+    bMetal.add(unitCyl, qx(s0, dTermFront), 5.5, qz(s0, dTermFront), 0, 7, 11, 7);
+    // tunel
+    spanBox(
+      bMetal,
+      unitBox,
+      qx(s0, dTermFront),
+      qz(s0, dTermFront),
+      qx(s1, dNose + 6),
+      qz(s1, dNose + 6),
+      9.2,
+      4.4,
+      3.8
+    );
+    // kabina na końcu + podpora
+    bMetal.add(unitBox, qx(s1, dNose + 5), 8.6, qz(s1, dNose + 5), 0, 6.5, 4.6, 5);
+    bMetal.add(unitCyl, qx(s1, dNose + 5), 3.4, qz(s1, dNose + 5), 0, 1.6, 6.8, 1.6);
+  }
+
+  /* ---------- 6. hangary ---------- */
+  const hangarCount = sizeK > 1.35 ? 3 : 2;
+  const hangDep = Math.min(apronDep * 0.8, 95);
+  const hangLen = hangDep * 1.15;
+  const hangH = 11 + 4 * sizeK; // ściana boczna; łupina dachu dokłada ok. 0,22 * rozpiętość
+  for (let i = 0; i < hangarCount; i++) {
+    const sgn = i === 2 ? 1 : -1;
+    const slot = i === 2 ? 0 : i;
+    const s = sgn * (apronLen / 2 + 70 + slot * (hangLen + 45) + hangLen / 2);
+    const dMid = dApron0 + hangDep / 2 + 6;
+    // hangar odpada, jeśli wyszedłby poza wolny odcinek osi (drugi pas startowy)
+    if (!fitsRun(s - hangLen / 2 - 30, s + hangLen / 2 + 30)) continue;
+    // ściany
+    spanBox(
+      bBuild,
+      unitBox,
+      qx(s - hangLen / 2, dMid),
+      qz(s - hangLen / 2, dMid),
+      qx(s + hangLen / 2, dMid),
+      qz(s + hangLen / 2, dMid),
+      hangH / 2,
+      hangDep,
+      hangH
+    );
+    // łupina dachu (półwalec wzdłuż osi hangaru)
+    const ry = Math.atan2(qx(1, 0) - qx(0, 0), qz(1, 0) - qz(0, 0));
+    bRoof.add(unitArch, qx(s, dMid), hangH, qz(s, dMid), ry, hangDep, hangDep * 0.44, hangLen);
+    // wrota od strony płyty
+    spanBox(
+      bMetal,
+      unitBox,
+      qx(s - hangLen * 0.44, dMid - hangDep / 2 - 0.3),
+      qz(s - hangLen * 0.44, dMid - hangDep / 2 - 0.3),
+      qx(s + hangLen * 0.44, dMid - hangDep / 2 - 0.3),
+      qz(s + hangLen * 0.44, dMid - hangDep / 2 - 0.3),
+      hangH * 0.38,
+      0.8,
+      hangH * 0.76
+    );
+    // plac przed hangarem
+    spanPave(
+      bPlain,
+      qx(s - hangLen / 2 - 10, dMid - hangDep / 2 - 45),
+      qz(s - hangLen / 2 - 10, dMid - hangDep / 2 - 45),
+      qx(s + hangLen / 2 + 10, dMid - hangDep / 2 - 45),
+      qz(s + hangLen / 2 + 10, dMid - hangDep / 2 - 45),
+      AP_Y_PLAIN,
+      86,
+      0
+    );
+  }
+
+  /* ---------- 7. wieża kontroli lotów ---------- */
+  // wieża staje za końcem płyty — a jak tam nie ma miejsca, to po drugiej stronie
+  let towerS = apronLen / 2 + 48;
+  if (!fitsRun(towerS - 40, towerS + 50)) towerS = -(apronLen / 2 + 48);
+  if (!fitsRun(towerS - 50, towerS + 50)) towerS = apronLen / 2 + 48;
+  const towerD = dApron1 + GAP_BRIDGE + termDep * 0.4;
+  const towerX = qx(towerS, towerD);
+  const towerZ = qz(towerS, towerD);
+  const towerH = 30 + 22 * sizeK;
+  const cabR = 7 + 2.2 * sizeK;
+  // trzon lekko zbieżny (dwa segmenty — jeden walec nie ma zbieżności w klonie)
+  bBuild.add(unitCyl, towerX, towerH * 0.3, towerZ, 0, cabR * 1.25, towerH * 0.6, cabR * 1.25);
+  bBuild.add(unitCyl, towerX, towerH * 0.78, towerZ, 0, cabR * 0.95, towerH * 0.36, cabR * 0.95);
+  // przeszklona kabina + okap
+  bGlass.add(unitTube, towerX, towerH + 4.5, towerZ, 0, cabR * 2, 9, cabR * 2);
+  bRoof.add(unitCyl, towerX, towerH + 9.6, towerZ, 0, cabR * 2.4, 1.6, cabR * 2.4);
+  bRoof.add(unitCyl, towerX, towerH - 0.4, towerZ, 0, cabR * 2.3, 1.2, cabR * 2.3);
+  // maszty antenowe
+  bMetal.add(unitCyl, towerX, towerH + 20, towerZ, 0, 0.6, 20, 0.6);
+  bMetal.add(unitCyl, towerX + 4.5, towerH + 13, towerZ + 2.5, 0, 0.4, 7, 0.4);
+  bMetal.add(unitCyl, towerX - 4.5, towerH + 13, towerZ - 2.5, 0, 0.4, 7, 0.4);
+  // budynek techniczny u podnóża
+  bBuild.add(unitBox, qx(towerS + 26, towerD), 4.5, qz(towerS + 26, towerD), 0, 26, 9, 22);
 
   const antennaTip = new THREE.Mesh(shared.geoLightSphere, shared.matLightRed);
-  antennaTip.position.set(towerX, 94.5, towerZ);
+  antennaTip.position.set(towerX, towerH + 31, towerZ);
   antennaTip.scale.setScalar(2.2);
+  antennaTip.name = 'towerBeacon';
   grp.add(antennaTip);
 
-  /* --- wiatrowskaz --- */
-  const sockX = lx(-(W / 2 + 70));
-  const sockZ = lz(L * 0.12);
-  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.7, 15, 6), shared.matMetal);
-  mast.position.set(sockX, 7.5, sockZ);
-  grp.add(mast);
+  /* ---------- 8. parking i droga dojazdowa ---------- */
+  {
+    const parkLen = termLen * 0.78;
+    spanPave(
+      bPlain,
+      qx(-parkLen / 2, dParkMid),
+      qz(-parkLen / 2, dParkMid),
+      qx(parkLen / 2, dParkMid),
+      qz(parkLen / 2, dParkMid),
+      AP_Y_PLAIN,
+      parkDep,
+      0
+    );
+    // droga dojazdowa — dokładnie pod zadaszeniem wejścia; dalej nie może iść,
+    // bo zlałaby się w jednej płaszczyźnie z betonem parkingu (migotanie)
+    const dRoad = canopyD;
+    spanPave(
+      bPlain,
+      qx(-termLen * 0.62, dRoad),
+      qz(-termLen * 0.62, dRoad),
+      qx(termLen * 0.62, dRoad),
+      qz(termLen * 0.62, dRoad),
+      AP_Y_PLAIN,
+      11,
+      0
+    );
+  }
 
-  const sock = new THREE.Mesh(new THREE.ConeGeometry(3.2, 13, 8, 1, true), shared.matWindsock);
+  /* ---------- 9. wiatrowskaz ---------- */
+  const sockX = px(L * 0.12, -(W / 2 + 70));
+  const sockZ = pz(L * 0.12, -(W / 2 + 70));
+  bMetal.add(unitCyl, sockX, 7.5, sockZ, 0, 1.2, 15, 1.2);
+  const sock = new THREE.Mesh(shared.geoWindsock, shared.matWindsock);
   sock.rotation.z = -Math.PI / 2; // oś stożka wzdłuż lokalnego +X
   sock.position.set(sockX + 7.5, 14.5, sockZ);
   sock.name = 'windsock';
   grp.add(sock);
 
-  /* --- światła: wszystkie na jednym InstancedMesh (1 drawcall) --- */
-  const defs = [];
-  const add = (s, d, y, color, size) => defs.push({ s, d, y, color, size });
-
-  // krawędziowe co ~150 m, białe
-  const edgeD = W / 2 + 5;
-  // max(1, ...) — przy pasie krótszym niż 150 m dzielilibyśmy przez zero
-  // i wszystkie światła krawędziowe wylądowałyby na NaN (niewidoczne instancje).
-  const edgeSteps = Math.max(1, Math.floor(L / 150));
-  for (let i = 0; i <= edgeSteps; i++) {
-    const s = -L / 2 + (i * L) / edgeSteps;
-    add(s, -edgeD, 1.0, 0xfff4d6, 3.2);
-    add(s, edgeD, 1.0, 0xfff4d6, 3.2);
+  /* ---------- 10. ogrodzenie ---------- */
+  /* Słupki idą do wspólnego InstancedMesh (świat), a dwa przęsła na każdy bok
+   * do scalonego mesha metalu — z powietrza widać linię, z progu pasa płot. */
+  const fMinS = sMin + 40;
+  const fMaxS = sMax - 40;
+  const fMinD = dMin + 40;
+  const fMaxD = dMax - 20;
+  const corners = [
+    [fMinS, fMinD],
+    [fMaxS, fMinD],
+    [fMaxS, fMaxD],
+    [fMinS, fMaxD],
+  ];
+  const wv = new THREE.Vector3();
+  for (let i = 0; i < 4; i++) {
+    const a = corners[i];
+    const b = corners[(i + 1) % 4];
+    const ax = px(a[0], a[1]);
+    const az = pz(a[0], a[1]);
+    const bx = px(b[0], b[1]);
+    const bz = pz(b[0], b[1]);
+    const len = Math.hypot(bx - ax, bz - az);
+    // przęsła
+    spanBox(bMetal, unitBox, ax, az, bx, bz, AP_FENCE_HEIGHT - 0.25, 0.12, 0.22);
+    spanBox(bMetal, unitBox, ax, az, bx, bz, AP_FENCE_HEIGHT * 0.5, 0.12, 0.18);
+    // słupki
+    const n = Math.max(2, Math.round(len / AP_FENCE_STEP));
+    const ry = grp.rotation.y + Math.atan2(bx - ax, bz - az);
+    for (let k = 0; k < n; k++) {
+      const t = k / n;
+      wv.set(ax + (bx - ax) * t, AP_FENCE_HEIGHT / 2, az + (bz - az) * t).applyMatrix4(grp.matrix);
+      props.fence.push({
+        x: wv.x,
+        y: wv.y,
+        z: wv.z,
+        ry,
+        sx: 0.3,
+        sy: AP_FENCE_HEIGHT,
+        sz: 0.3,
+        color: 0x9aa3ad,
+      });
+    }
   }
 
-  // progi (zielone) i końce pasa (czerwone)
-  const across = 8;
-  for (let i = 0; i < across; i++) {
-    const d = -W / 2 + (i * W) / (across - 1);
-    add(-L / 2, d, 1.0, 0x2ad46a, 3.0);
-    add(L / 2, d, 1.0, 0x2ad46a, 3.0);
-    add(-L / 2 - 28, d, 1.0, 0xff3322, 3.0);
-    add(L / 2 + 28, d, 1.0, 0xff3322, 3.0);
+  /* ---------- 11. samoloty na stanowiskach i pojazdy obsługi ---------- */
+  const pushWorld = (list, s, d, localRy, extra) => {
+    wv.set(qx(s, d), 0, qz(s, d)).applyMatrix4(grp.matrix);
+    list.push(
+      Object.assign({ x: wv.x, y: wv.y + (extra.dy || 0), z: wv.z, ry: grp.rotation.y + localRy }, extra)
+    );
+  };
+  // zwrot „nosem do terminalu" = kierunek rosnącego d (lokalnie i w świecie)
+  const noseLocal = Math.atan2(qx(0, 1) - qx(0, 0), qz(0, 1) - qz(0, 0));
+  const noseRy = noseLocal + grp.rotation.y;
+  const tints = [0xffffff, 0xeef2f6, 0xdfe6ee, 0xf2ece2];
+  for (let i = 0; i < stands; i++) {
+    if (rng() > 0.68) continue; // część stanowisk pustych — lotnisko ma żyć, nie być pełne
+    const s = standS(i);
+    wv.set(qx(s, dNose - 18), 0, qz(s, dNose - 18)).applyMatrix4(grp.matrix);
+    props.aircraft.push({
+      x: wv.x,
+      y: wv.y,
+      z: wv.z,
+      ry: noseRy,
+      color: tints[(i + Math.abs(Math.round(ap.x))) & 3],
+    });
+    // obsługa przy samolocie: ciągnik, taśmociąg, autobus
+    pushWorld(props.vehicles, s - 16, dNose - 40, noseLocal, { sx: 2.6, sy: 2.4, sz: 6, dy: 1.2, color: 0xf0c419 });
+    pushWorld(props.vehicles, s + 14, dNose - 8, noseLocal, { sx: 2.4, sy: 2.2, sz: 5.4, dy: 1.1, color: 0xdfe3e8 });
+    if (i % 2 === 0) {
+      pushWorld(props.vehicles, s + 24, dNose - 30, noseLocal + 0.3, {
+        sx: 2.8,
+        sy: 3,
+        sz: 11,
+        dy: 1.5,
+        color: 0x4a90d9,
+      });
+    }
   }
-
-  // światła podejścia: APPROACH_LIGHT_REACH metrów przed każdym progiem, w osi pasa
-  const barRow = Math.max(1, Math.round(APPROACH_LIGHT_ROWS * 0.53)); // poprzeczka ~300 m przed progiem
-  for (const sign of [-1, 1]) {
-    for (let k = 1; k <= APPROACH_LIGHT_ROWS; k++) {
-      const s = sign * (L / 2 + k * APPROACH_LIGHT_SPACING);
-      add(s, 0, 1.4, 0xffffff, 3.4);
-      if (k === barRow) {
-        for (const d of [-45, -22, 22, 45]) add(s, d, 1.4, 0xffffff, 3.2);
+  // auta na parkingu — dwa rzędy
+  {
+    const parkLen = termLen * 0.78;
+    const rows = 2;
+    const perRow = Math.max(6, Math.round(parkLen / 14));
+    const carCols = [0xd7dbe0, 0x2f3b4a, 0xa52f2f, 0x2f6b3a, 0xe8e2d4, 0x3c4b63];
+    for (let r = 0; r < rows; r++) {
+      const d = dParkMid + (r - 0.5) * parkDep * 0.42;
+      for (let k = 0; k < perRow; k++) {
+        if (rng() > 0.82) continue;
+        const s = -parkLen / 2 + 7 + (k * (parkLen - 14)) / (perRow - 1);
+        pushWorld(props.vehicles, s, d, noseLocal, {
+          sx: 1.9,
+          sy: 1.5,
+          sz: 4.4,
+          dy: 0.8,
+          color: carCols[(k + r * 3) % carCols.length],
+        });
       }
     }
+  }
+
+  /* ---------- 12. światła (wszystkie pasy w jednym InstancedMesh) ---------- */
+  const defs = [];
+  /** @param f układ pasa, s/d w jego własnych współrzędnych */
+  const add = (f, s, d, y, color, size) => defs.push({ x: rx(f, s, d), z: rz(f, s, d), y, color, size });
+
+  for (const f of frames) {
+    const rl = f.r.length;
+    const rw = f.r.width;
+
+    // krawędziowe co ~150 m, białe
+    // max(1, ...) — przy pasie krótszym niż 150 m dzielilibyśmy przez zero
+    // i wszystkie światła krawędziowe wylądowałyby na NaN (niewidoczne instancje).
+    const edgeSteps = Math.max(1, Math.floor(rl / 150));
+    const edgeD = rw / 2 + 5;
+    for (let i = 0; i <= edgeSteps; i++) {
+      const s = -rl / 2 + (i * rl) / edgeSteps;
+      add(f, s, -edgeD, 1.0, 0xfff4d6, 3.2);
+      add(f, s, edgeD, 1.0, 0xfff4d6, 3.2);
+    }
+
+    // progi (zielone) i końce pasa (czerwone)
+    const across = 8;
+    for (let i = 0; i < across; i++) {
+      const d = -rw / 2 + (i * rw) / (across - 1);
+      add(f, -rl / 2, d, 1.0, 0x2ad46a, 3.0);
+      add(f, rl / 2, d, 1.0, 0x2ad46a, 3.0);
+      add(f, -rl / 2 - 28, d, 1.0, 0xff3322, 3.0);
+      add(f, rl / 2 + 28, d, 1.0, 0xff3322, 3.0);
+    }
+
+    // światła podejścia: APPROACH_LIGHT_REACH metrów przed każdym progiem, w osi pasa
+    const barRow = Math.max(1, Math.round(APPROACH_LIGHT_ROWS * 0.53)); // poprzeczka ~300 m przed progiem
+    for (const sign of [-1, 1]) {
+      for (let k = 1; k <= APPROACH_LIGHT_ROWS; k++) {
+        const s = sign * (rl / 2 + k * APPROACH_LIGHT_SPACING);
+        add(f, s, 0, 1.4, 0xffffff, 3.4);
+        if (k === barRow) {
+          for (const d of [-45, -22, 22, 45]) add(f, s, d, 1.4, 0xffffff, 3.2);
+        }
+      }
+    }
+  }
+
+  // maszty oświetleniowe płyty: słup w metalu, lampa w tym samym meshu świateł
+  for (let i = 0; i < 4; i++) {
+    const s = -apronLen / 2 + (i * apronLen) / 3;
+    const d = dApron1 - 6;
+    const mx = qx(s, d);
+    const mz = qz(s, d);
+    bMetal.add(unitCyl, mx, 13, mz, 0, 1.3, 26, 1.3);
+    bMetal.add(unitBox, mx, 26.6, mz, 0, 7, 1.4, 2.2);
+    defs.push({ x: mx, z: mz, y: 27.4, color: 0xfff0c0, size: 4.2 });
   }
 
   /* --- PAPI NIE JEST TUTAJ ---
@@ -1121,7 +2088,7 @@ function buildAirport(ap, shared) {
   const dummy = new THREE.Object3D();
   const tmpColor = new THREE.Color();
   defs.forEach((o, i) => {
-    dummy.position.set(lx(o.d), o.y, lz(o.s));
+    dummy.position.set(o.x, o.y, o.z);
     dummy.scale.setScalar(o.size);
     dummy.rotation.set(0, 0, 0);
     dummy.updateMatrix();
@@ -1132,7 +2099,19 @@ function buildAirport(ap, shared) {
   if (lights.instanceColor) lights.instanceColor.needsUpdate = true;
   grp.add(lights);
 
-  /* --- słup światła nad celem (domyślnie wyłączony) --- */
+  /* ---------- 13. scalone meshe (jeden drawcall na materiał) ---------- */
+  const merged = [
+    bPave.build(shared.matTaxiway, 'pavementTaxi'),
+    bPlain.build(shared.matConcrete, 'pavementPlain'),
+    bBuild.build(shared.matBuilding, 'buildings'),
+    bGlass.build(shared.matGlass, 'glass'),
+    bRoof.build(shared.matRoof, 'roofs'),
+    bMetal.build(shared.matMetal, 'metal'),
+  ];
+  for (const m of merged) if (m) grp.add(m);
+  for (const g of scrap) g.dispose();
+
+  /* ---------- 14. słup światła nad celem (domyślnie wyłączony) ---------- */
   const pillarMat = new THREE.MeshBasicMaterial({
     color: ap.color,
     transparent: true,
@@ -1781,17 +2760,26 @@ export function createWorld(scene, options) {
   /* --- miękka plama: chmury, poświata PAPI i cień samolotu (jedna tekstura) --- */
   const softTex = makeCloudTexture();
 
-  /* --- współdzielone geometrie i materiały lotnisk --- */
+  /* --- współdzielone geometrie i materiały lotnisk ---
+   * JEDEN komplet na całą mapę. Siedem portów ma więc siedem tekstur pasa
+   * (każdy ma własne numery progów) i ani jednego materiału więcej. */
   const shared = {
     geoLightBox: new THREE.BoxGeometry(1, 1, 1),
     geoLightSphere: new THREE.SphereGeometry(1, 6, 4),
+    geoWindsock: new THREE.ConeGeometry(3.2, 13, 8, 1, true),
     // słup nad celem ma sięgać ponad górne piętro chmur, inaczej znika w ławicy
     geoPillar: new THREE.CylinderGeometry(400, 400, PILLAR_HEIGHT, 24, 1, true),
     matSkirt: new THREE.MeshLambertMaterial({ color: 0x3f5533 }),
     matConcrete: new THREE.MeshLambertMaterial({ color: 0x55595d }),
+    matTaxiway: new THREE.MeshLambertMaterial({ map: makeTaxiwayTexture() }),
+    matApron: new THREE.MeshLambertMaterial({ map: makeApronTexture() }),
     matBuilding: new THREE.MeshLambertMaterial({ color: 0xc9ced6, flatShading: true }),
+    matRoof: new THREE.MeshLambertMaterial({ color: 0x7b838d, flatShading: true }),
     matGlass: new THREE.MeshLambertMaterial({ color: 0x16263a, emissive: 0x0d1a2b }),
     matMetal: new THREE.MeshLambertMaterial({ color: 0x9aa3ad }),
+    matFence: new THREE.MeshLambertMaterial({ color: 0xffffff }),
+    matVehicle: new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true }),
+    matParked: new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true }),
     matWindsock: new THREE.MeshLambertMaterial({
       color: 0xff7a1a,
       side: THREE.DoubleSide,
@@ -1801,15 +2789,20 @@ export function createWorld(scene, options) {
     matLightRed: new THREE.MeshBasicMaterial({ color: 0xff2200, toneMapped: false }),
   };
 
-  /* --- lotniska --- */
+  /* --- lotniska ---
+   * Drobiazgi (słupki ogrodzenia, pojazdy, zaparkowane samoloty) zbierają się
+   * ze WSZYSTKICH lotnisk do wspólnych list i trafiają na końcu do trzech
+   * InstancedMesh — 3 drawcalle na całą mapę zamiast 3 na lotnisko. */
   const pillars = new Map();
   const windsocks = []; // podręczna lista — żeby nie szukać po nazwie co klatkę
+  const apProps = { fence: [], vehicles: [], aircraft: [] };
   for (const ap of AIRPORTS) {
-    const built = buildAirport(ap, shared);
+    const built = buildAirport(ap, shared, apProps);
     root.add(built.group);
     pillars.set(ap.id, built.pillar);
     windsocks.push({ mesh: built.windsock, phase: ap.x * 0.0001 });
   }
+  for (const mesh of buildAirportProps(apProps, shared)) root.add(mesh);
 
   /* --- PAPI: jeden zestaw na próg, wspólny dla wszystkich lotnisk --- */
   const papi = buildPapi(shared, softTex);
@@ -2000,6 +2993,7 @@ export function createWorld(scene, options) {
     // geometrie współdzielone, które mogły nie trafić do żadnego mesha
     geometries.add(shared.geoLightBox);
     geometries.add(shared.geoLightSphere);
+    geometries.add(shared.geoWindsock);
     geometries.add(shared.geoPillar);
 
     for (const t of textures) t.dispose();
