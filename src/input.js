@@ -438,6 +438,7 @@ export function createInput() {
     else if (act === 'flaps') actions.flaps = true;
     else if (act === 'view') actions.view = true;
     else if (act === 'pause') actions.pause = true;
+    else if (act === 'timewarp') actions.timewarp = true;
   }
 
   function releaseAct(act) {
@@ -587,6 +588,9 @@ export function createInput() {
     // Bez tego na telefonie nie da się wyjść do menu — klawisz Esc jest
     // niedostępny, a pauza to jedyna droga powrotu.
     ensureTouchButton('pause', 'PAUZA');
+    // Przyspieszenie czasu było dostępne wyłącznie pod klawiszem T —
+    // czyli na telefonie wcale.
+    ensureTouchButton('timewarp', 'CZAS');
     paintSpoilers();
 
     // Zapytanie idzie PO dołożeniu przycisków, więc nowe dostają ten sam

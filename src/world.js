@@ -3025,9 +3025,18 @@ function vegetationHeightMask(h) {
  * @param {number} o.grid   ile kafli na bok (nieparzyste)
  * @param {number} o.per    ile slotów na kafel
  * @param {number} o.seed   ziarno RNG — ten sam kafel zawsze wygląda tak samo
- * @param {(d: THREE.Object3D, x: number, z: number, rng: () => number, w: number) => boolean} o.spawn
- *        wypełnia `d` i zwraca true, jeśli instancja ma powstać; `w` to waga
- *        wynikająca z wygaszania przy krawędzi pola (0..1).
+ * @param {(d: THREE.Object3D, x: number, z: number, rng: () => number) => boolean} o.spawn
+ *        wypełnia `d` i zwraca true, jeśli instancja ma powstać.
+ *
+ * ⚠ ZAWARTOŚĆ KAFLA ZALEŻY WYŁĄCZNIE OD (cx, cz) — nigdy od jego położenia
+ * względem kamery. To warunek poprawności pola toroidalnego, nie kosmetyka:
+ * kafel wchodzi do pola zawsze od KRAWĘDZI, jest wypełniany RAZ i nie jest
+ * przeliczany, kiedy dryfuje do środka. Wcześniej `fillCell` dostawał tu wagę
+ * wygaszania krawędziowego, więc każdy nowy kafel zapamiętywał na stałe
+ * gęstość z chwili wejścia — bliską zeru — i mapa pustoszała w miarę lotu.
+ * Zmierzone: po 200 klatkach lotu w polu zostawało 0-13 % drzew, 8 % głazów
+ * i 23-50 % zabudowy w stosunku do tego samego miejsca zbudowanego od zera.
+ * Wygaszanie krawędziowe robi teraz shader (patrz applyFieldEdgeFade).
  */
 function createScatterField({ mesh, cell, grid, per, seed, spawn }) {
   const slots = grid * grid;
@@ -3038,14 +3047,11 @@ function createScatterField({ mesh, cell, grid, per, seed, spawn }) {
   const cellX = new Int32Array(slots).fill(UNSET);
   const cellZ = new Int32Array(slots).fill(UNSET);
 
-  // kolejność kafli od środka na zewnątrz + waga wygaszania przy krawędzi pola
+  // kolejność odświeżania kafli: od środka pola na zewnątrz
   const order = [];
   for (let dx = -r; dx <= r; dx++) {
     for (let dz = -r; dz <= r; dz++) {
-      const d = Math.hypot(dx, dz) / (r + 0.5);
-      // pole jest kołem wpisanym w kwadrat: gęstość gaśnie na ostatnich 45 %
-      // promienia, więc granica zalesienia nie rysuje się na ziemi jako okrąg
-      order.push({ dx, dz, d2: dx * dx + dz * dz, w: 1 - smoothstep(0.55, 1.0, d) });
+      order.push({ dx, dz, d2: dx * dx + dz * dz });
     }
   }
   order.sort((a, b) => a.d2 - b.d2);
@@ -3062,7 +3068,7 @@ function createScatterField({ mesh, cell, grid, per, seed, spawn }) {
   let centerZ = UNSET;
   let queue = 0; // pozycja w `order` — ile kafli już sprawdziliśmy po przesunięciu
 
-  function fillCell(cx, cz, weight) {
+  function fillCell(cx, cz) {
     const slot = mod(cx, grid) * grid + mod(cz, grid);
     const base = slot * per;
     const rng = makeRng(seed ^ (Math.imul(cx, 73856093) ^ Math.imul(cz, 19349663)));
@@ -3073,7 +3079,7 @@ function createScatterField({ mesh, cell, grid, per, seed, spawn }) {
     for (let k = 0; k < tries && n < per; k++) {
       const x = ox + (rng() - 0.5) * cell;
       const z = oz + (rng() - 0.5) * cell;
-      if (spawn(dummy, x, z, rng, weight)) {
+      if (spawn(dummy, x, z, rng)) {
         dummy.updateMatrix();
         mesh.setMatrixAt(base + n, dummy.matrix);
         n++;
@@ -3102,13 +3108,23 @@ function createScatterField({ mesh, cell, grid, per, seed, spawn }) {
 
     let budget = FIELD_BUDGET;
     if (cx0 !== centerX || cz0 !== centerZ) {
-      // skok większy niż całe pole (start lotu, zmiana lotniska) — budujemy od razu,
-      // bo „doczytywanie" przez kilkadziesiąt klatek byłoby widoczne jako wyrastanie lasu
       const jump = Math.max(Math.abs(cx0 - centerX), Math.abs(cz0 - centerZ));
       centerX = cx0;
       centerZ = cz0;
       queue = 0;
-      if (jump > grid) budget = slots;
+      /**
+       * SKOK POZYCJI (start lotu, zmiana lotniska) — pole budujemy od razu
+       * w całości, bo doczytywanie po FIELD_BUDGET kafli na klatkę widać jako
+       * wyrastanie lasu spod ziemi.
+       *
+       * Próg to JEDEN kafel, nie całe pole. Najmniejszy kafel ma bok 600 m,
+       * a lot ciągły pokonuje w klatce kilka metrów — przeskok o dwa kafle
+       * nie może więc pochodzić z lotu, tylko z teleportacji. Poprzedni próg
+       * (`jump > grid`) przepuszczał skoki rzędu kilkunastu kilometrów —
+       * czyli typową odległość między lotniskami: po zmianie lotniska
+       * przepadało do 45 z 81 kafli i wracały przez ok. 40 klatek.
+       */
+      if (jump > 1) budget = slots;
     }
 
     let done = 0;
@@ -3118,12 +3134,73 @@ function createScatterField({ mesh, cell, grid, per, seed, spawn }) {
       const cz = centerZ + o.dz;
       const slot = mod(cx, grid) * grid + mod(cz, grid);
       if (cellX[slot] === cx && cellZ[slot] === cz) continue; // kafel już aktualny
-      fillCell(cx, cz, o.w);
+      fillCell(cx, cz);
       done++;
     }
   }
 
   return { update };
+}
+
+/**
+ * WYGASZANIE GĘSTOŚCI PRZY KRAWĘDZI POLA — ROBIONE PRZY RYSOWANIU.
+ *
+ * Pole jest kwadratem kafli, więc bez wygaszania las kończyłby się prostą
+ * krawędzią jadącą razem z kamerą (dla drzew 2,7 km, gdzie mgła wygasza
+ * dopiero 1 % kontrastu — czyli krawędź doskonale widoczną).
+ *
+ * Wygaszania NIE WOLNO zapisać w kaflu: kafel wchodzi do pola od krawędzi
+ * i nigdy nie jest przeliczany, więc zapamiętałby na stałe gęstość bliską
+ * zeru (patrz komentarz przy createScatterField). Robi je więc shader —
+ * co klatkę, z aktualnej odległości instancji od kamery:
+ *
+ *   waga = 1 - smoothstep(0.55 R, R, odległość)   (ten sam profil co dawniej)
+ *   instancja ma stały klucz w [0,1) i znika, gdy klucz > waga
+ *
+ * Klucz pochodzi z numeru slotu (ciąg złotego podziału — równomierny, więc
+ * w każdym kaflu zostaje dokładnie ułamek `waga` instancji). Sloty kafla są
+ * wypełniane w kolejności losowania pozycji, czyli losowo względem geografii,
+ * więc wybór „kluczy poniżej progu" to nieobciążony podzbiór losowy.
+ * Instancja wygaszona dostaje zerowy rozmiar, czyli zdegenerowany trójkąt —
+ * dokładnie to samo, co robił pusty slot.
+ *
+ * Koszt: kilka instrukcji na wierzchołek, zero drawcalli, zero pracy CPU,
+ * zero dodatkowych atrybutów i bajtów pamięci.
+ *
+ * `gl_InstanceID` jest dostępne bez zastrzeżeń — three r171 kompiluje
+ * wszystkie wbudowane materiały jako `#version 300 es`.
+ * Kod GLSL musi być czystym ASCII (uzasadnienie przy buildSky).
+ *
+ * @param {THREE.Material} material materiał puli instancji
+ * @param {number} radius promień pola [m] = grid * cell / 2
+ */
+function applyFieldEdgeFade(material, radius) {
+  const uFieldFade = { value: new THREE.Vector2(radius * 0.55, radius) };
+
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uFieldFade = uFieldFade;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform vec2 uFieldFade;')
+      .replace(
+        '#include <begin_vertex>',
+        /* glsl */ `
+        #include <begin_vertex>
+        #ifdef USE_INSTANCING
+          // instanceMatrix[3] is the instance origin in local space
+          vec3 fieldOrigin = ( modelMatrix * instanceMatrix[ 3 ] ).xyz;
+          float fieldDist = length( fieldOrigin.xz - cameraPosition.xz );
+          float fieldWeight = 1.0 - smoothstep( uFieldFade.x, uFieldFade.y, fieldDist );
+          // stable per-slot key, golden ratio sequence (never exactly 0.0)
+          float fieldKey = fract( ( float( gl_InstanceID ) + 0.5 ) * 0.6180339887 );
+          transformed *= step( fieldKey, fieldWeight );
+        #endif
+        `
+      );
+  };
+  // wszystkie pola wstrzykują identyczny kod i różnią się wyłącznie uniformem,
+  // więc jeden klucz cache wystarczy: nie mnożymy skompilowanych programów,
+  // a jednocześnie nie zderzamy się z materiałami bez wygaszania (klucz '')
+  material.customProgramCacheKey = () => 'fieldEdgeFade';
 }
 
 /**
@@ -3139,6 +3216,8 @@ function buildVegetation() {
   const addField = (mesh, cfg, seed, spawn) => {
     mesh.frustumCulled = false; // instancje żyją wokół kamery, bounding sphere i tak by nie ciął
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    // promień pola = połowa jego boku; stąd zasięgi podane przy FIELD_*
+    applyFieldEdgeFade(mesh.material, (cfg.grid * cfg.cell) / 2);
     meshes.push(mesh);
     fields.push(createScatterField({ mesh, cell: cfg.cell, grid: cfg.grid, per: cfg.per, seed, spawn }));
   };
@@ -3155,8 +3234,8 @@ function buildVegetation() {
     capacity(FIELD_CONIFER)
   );
   conifer.name = 'trees'; // UWAGA: nazwa jest kontraktem dla weather.js
-  addField(conifer, FIELD_CONIFER, 0x7bee5, (d, x, z, rng, w) => {
-    const mask = forestMask(x, z) * w;
+  addField(conifer, FIELD_CONIFER, 0x7bee5, (d, x, z, rng) => {
+    const mask = forestMask(x, z);
     if (mask <= 0.02 || rng() > mask) return false;
     if (inRunwayZone(x, z, CLEAR_TREE)) return false;
     const h = terrainHeightMesh(x, z);
@@ -3181,11 +3260,11 @@ function buildVegetation() {
     capacity(FIELD_BROADLEAF)
   );
   broadleaf.name = 'treesBroadleaf';
-  addField(broadleaf, FIELD_BROADLEAF, 0x51eaf, (d, x, z, rng, w) => {
+  addField(broadleaf, FIELD_BROADLEAF, 0x51eaf, (d, x, z, rng) => {
     // stała składowa 0.07 to pojedyncze drzewa na miedzach i przy drogach —
     // dzięki niej także nad otwartym polem oko ma do czego przyłożyć skalę
     // (ok. 35 drzew/km², czyli jedno co ~170 m)
-    const mask = Math.max(forestMask(x, z), 0.07) * w;
+    const mask = Math.max(forestMask(x, z), 0.07);
     if (mask <= 0.02 || rng() > mask) return false;
     if (inRunwayZone(x, z, CLEAR_TREE)) return false;
     const h = terrainHeightMesh(x, z);
@@ -3208,9 +3287,9 @@ function buildVegetation() {
     capacity(FIELD_BUSH)
   );
   bushes.name = 'bushes';
-  addField(bushes, FIELD_BUSH, 0xb0527, (d, x, z, rng, w) => {
+  addField(bushes, FIELD_BUSH, 0xb0527, (d, x, z, rng) => {
     // krzewy rosną i w lesie, i na miedzach — stąd stała składowa
-    const mask = (0.22 + forestMask(x, z) * 0.5) * w;
+    const mask = 0.22 + forestMask(x, z) * 0.5;
     if (rng() > mask) return false;
     if (inRunwayZone(x, z, CLEAR_BUSH)) return false;
     const h = terrainHeightMesh(x, z);
@@ -3231,8 +3310,7 @@ function buildVegetation() {
     capacity(FIELD_ROCK)
   );
   rocks.name = 'rocks';
-  addField(rocks, FIELD_ROCK, 0x3c0a1, (d, x, z, rng, w) => {
-    if (rng() > w) return false;
+  addField(rocks, FIELD_ROCK, 0x3c0a1, (d, x, z, rng) => {
     if (inRunwayZone(x, z, CLEAR_ROCK)) return false;
     const h = terrainHeightMesh(x, z);
     if (h < SCATTER_MIN_H) return false;
@@ -3254,8 +3332,7 @@ function buildVegetation() {
     capacity(FIELD_FARM)
   );
   farms.name = 'farms';
-  addField(farms, FIELD_FARM, 0xfa12b, (d, x, z, rng, w) => {
-    if (rng() > w) return false;
+  addField(farms, FIELD_FARM, 0xfa12b, (d, x, z, rng) => {
     if (inRunwayZone(x, z, CLEAR_FARM) || nearAirport(x, z, 0.8)) return false;
     // zabudowa trzyma się otwartego terenu, nie środka lasu
     if (rng() > 1 - forestMask(x, z) * 0.85) return false;
@@ -3276,8 +3353,10 @@ function buildVegetation() {
     capacity(FIELD_MAST)
   );
   masts.name = 'masts';
-  addField(masts, FIELD_MAST, 0x2ba57, (d, x, z, rng, w) => {
-    if (rng() > w * 0.75) return false;
+  addField(masts, FIELD_MAST, 0x2ba57, (d, x, z, rng) => {
+    // maszt nie stoi w każdym możliwym miejscu — rzadkość jest cechą obiektu,
+    // nie wygaszania krawędziowego (to robi teraz shader)
+    if (rng() > 0.75) return false;
     if (nearAirport(x, z, AP_CLEAR_MAST)) return false;
     const h = terrainHeightMesh(x, z);
     if (h < 40) return false;
