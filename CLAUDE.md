@@ -107,12 +107,48 @@ odwrócony kurs na ziemi, przedwczesne oderwanie i przechylony pas; nadzorca zna
 u agentów konflikt mgły między modułami, obcinanie pasa przy podejściu i zbyt rzadką
 siatkę terenu. Żadna strona nie wystarczy sama.
 
+## Wydawanie wersji — procedura obowiązkowa
+
+**`vite build` NIE JEST TESTEM.** Sprawdza składnię, nie wykonuje kodu. Brakujące pole
+obiektu, literówka w nazwie właściwości czy niezainicjowana mapa przechodzą przez build
+bez słowa i wywracają grę dopiero przy uruchomieniu.
+
+Tak powstało wydanie **v1.0.0**: `shared.runwayMats` było używane w dwóch miejscach
+i nigdzie nie tworzone. `createWorld` rzucał wyjątkiem przy budowie pierwszego lotniska,
+menu zostawało puste — zero samolotów, zero lotnisk, zero pogody. Na każdym urządzeniu.
+Build przeszedł, wdrożenie przeszło, plik zwracał HTTP 200, w kodzie były wszystkie
+napisy — a gra nie startowała.
+
+Serwer deweloperski też nie wystarczy: działał, bo w katalogu leżały niezacommitowane
+zmiany innego agenta, które przypadkiem tworzyły to brakujące pole. **Testowane było
+co innego niż wypuszczone.**
+
+Przed każdym `git tag`:
+
+1. `git status` — katalog **musi** być czysty. Jeśli nie jest, odłóż zmiany i zbuduj
+   dokładnie ten kod, który trafi do wydania.
+2. Zbuduj z tą samą ścieżką bazową co produkcja:
+   `PUBLIC_BASE=/skyroutes/ npx vite build`
+3. Postaw wynik **pod podkatalogiem** (GitHub Pages serwuje z `/skyroutes/`, nie z korzenia)
+   i otwórz w przeglądarce.
+4. Sprawdź dwie rzeczy, których nie widać w logach budowania:
+   - **menu się wypełnia** — są samoloty, lotniska i warianty pogody,
+   - **konsola jest czysta** i lot startuje po kliknięciu.
+5. Dopiero wtedy taguj i wypychaj.
+
+Po wdrożeniu sprawdź wersję **na żywej stronie**, nie na własnej kopii — i pamiętaj,
+że sieć dostarczania treści GitHuba potrzebuje do minuty, a zapisana kopia w przeglądarce
+potrafi serwować starą wersję mimo odświeżenia.
+
+Pobranie pliku i obecność ciągów znakowych w kodzie **nie są dowodem**, że gra działa.
+
 ## Komendy
 
 ```bash
 npm run dev          # serwer deweloperski
-npx vite build       # build produkcyjny — musi przechodzić przed commitem
+npx vite build       # build produkcyjny — sprawdza składnię, NIE wykonuje kodu
 git push             # uruchamia publikację na GitHub Pages
+git push --follow-tags   # wypycha też tagi, czyli numer wydania widoczny w grze
 ```
 
 Dane źródłowe lotnisk i raport z researchu: `docs/lotniska-polska-raport.md`.
