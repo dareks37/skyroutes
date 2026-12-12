@@ -433,6 +433,34 @@ function makeSeaDepthTexture(heights, n) {
   return tex;
 }
 
+/* --- tekstura nawierzchni pasa: rozmiar i wzorzec proporcji ---
+ *
+ * Pomiar przed zmianą: 10 pasów = 10 tekstur 256x2048 RGBA = 26,7 MB z mipmapami.
+ * Tekstury różniły się trzema rzeczami: numerami progów, ziarnem asfaltu
+ * (losowanym z id lotniska) i przelicznikiem metry->piksele, bo malowanie było
+ * skalowane do RZECZYWISTEJ długości i szerokości danego pasa.
+ *
+ * Dwie pierwsze różnice są bez znaczenia dla dzielenia (ziarno to szum), trzecia
+ * blokowała je całkowicie — żadne dwa pasy w grze nie mają tych samych wymiarów.
+ * Dlatego malowanie rysujemy w proporcjach WZORCOWEGO pasa 2500 x 45 m, przez co
+ * zawartość tekstury zależy wyłącznie od pary numerów progów. Kreski na dłuższym
+ * pasie rosną razem z nim (na 3690 m kreska osi ma 44 m zamiast 30 m) — różnicy
+ * nie da się zauważyć bez miarki, a 10 tekstur schodzi do 8 (tyle jest unikalnych
+ * par numerów na mapie).
+ *
+ * Wysokość 2048 -> 1024: wzdłuż pasa gęstość tekstury to i tak 0,41 px/m przy
+ * 5,7 px/m w poprzek, czyli oś długa jest magnitudę rzadsza i z kabiny i tak
+ * widać rozmycie. Numer progu zachowuje DOKŁADNIE ten sam kształt na ziemi
+ * (spłaszczamy glif w canvasie — patrz drawNumber), traci tylko połowę tekseli
+ * na tej samej, najrzadszej osi. Razem: 26,7 MB -> 10,7 MB.
+ */
+const RWY_TEX_W = 256;
+const RWY_TEX_H = 1024;
+const RWY_REF_LENGTH = 2500; // wzorcowy pas, do którego skalowane jest malowanie
+const RWY_REF_WIDTH = 45;
+/** Pierwotna wysokość tekstury — stąd biorą się proporcje numerów progów. */
+const RWY_BASE_H = 2048;
+
 /**
  * Nawierzchnia pasa startowego: asfalt, przerywana oś, progi „zebra",
  * punkty celowania i numery pasa na obu końcach.
@@ -442,27 +470,27 @@ function makeSeaDepthTexture(heights, n) {
  * górny brzeg obrazu (v = 1) leży na progu w kierunku `heading`, a dolny
  * (v = 0) na progu przeciwnym.
  *
- * Argumentem jest OPIS POJEDYNCZEGO PASA z airportRunways() — dzięki temu
- * lotnisko z kilkoma pasami dostaje osobną, poprawnie podpisaną nawierzchnię
- * dla każdego z nich, a nie siedem kopii tej samej.
+ * Argumentem jest OPIS POJEDYNCZEGO PASA z airportRunways(). Z całego opisu
+ * liczy się już tylko para `labels` — reszta (wymiary, klucz) nie wpływa na
+ * obraz, więc pasy o tych samych numerach progów dzielą jedną teksturę.
  * @param {{key: string, length: number, width: number, labels: string[]}} rwy
  */
 function makeRunwayTexture(rwy) {
-  const W = 256;
-  const H = 2048;
+  const W = RWY_TEX_W;
+  const H = RWY_TEX_H;
   const cv = newCanvas(W, H);
   const g = cv.getContext('2d');
 
-  // metry -> piksele
-  const mz = (m) => (m * H) / rwy.length;
-  const mx = (m) => (m * W) / rwy.width;
+  // metry -> piksele (proporcje pasa WZORCOWEGO, nie tego konkretnego)
+  const mz = (m) => (m * H) / RWY_REF_LENGTH;
+  const mx = (m) => (m * W) / RWY_REF_WIDTH;
 
   // --- asfalt + ziarno ---
   g.fillStyle = '#2f3337';
   g.fillRect(0, 0, W, H);
-  // ziarno z identyfikatora lotniska — ale tak, żeby pusty/nietypowy id
-  // nie dał NaN (makeRng(NaN) zwraca same NaN-y i ziarno asfaltu znika)
-  const idSeed = String(rwy.key || '')
+  // ziarno z numerów progów — ale tak, żeby pusta/nietypowa para
+  // nie dała NaN (makeRng(NaN) zwraca same NaN-y i ziarno asfaltu znika)
+  const idSeed = String((rwy.labels && rwy.labels.join('/')) || '')
     .split('')
     .reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7);
   const rng = makeRng(0xa5f0 + idSeed);
@@ -518,6 +546,10 @@ function makeRunwayTexture(rwy) {
     g.save();
     g.translate(W / 2, yCenter);
     if (flip) g.rotate(Math.PI);
+    // Glif rysujemy w pełnej szerokości (jak dotąd), ale spłaszczony w osi
+    // długości pasa — dzięki temu numer ma na ziemi dokładnie ten sam kształt
+    // co przy teksturze 2048 px, mimo o połowę niższego canvasu.
+    g.scale(1, H / RWY_BASE_H);
     g.fillStyle = white;
     g.font = `bold ${Math.round(W * 0.42)}px "Arial Narrow", Arial, sans-serif`;
     g.textAlign = 'center';
@@ -539,6 +571,23 @@ function makeRunwayTexture(rwy) {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 8; // three przytnie do możliwości GPU
   return tex;
+}
+
+/**
+ * Materiał nawierzchni pasa — JEDEN na unikalną parę numerów progów.
+ *
+ * Cache siedzi w obiekcie `shared` (czyli żyje tyle, co jeden świat), a nie
+ * w module: po `dispose()` tekstury są zwolnione i globalny cache oddawałby
+ * martwe obiekty przy ponownym `createWorld`.
+ */
+function runwayMaterial(rwy, shared) {
+  const key = (rwy.labels && rwy.labels.join('/')) || 'xx';
+  let mat = shared.runwayMats.get(key);
+  if (!mat) {
+    mat = new THREE.MeshLambertMaterial({ map: makeRunwayTexture(rwy) });
+    shared.runwayMats.set(key, mat);
+  }
+  return mat;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1059,6 +1108,58 @@ const AP_HOLD_LENGTH = 6;
 /** Litery dróg kołowania. ICAO nie używa I, O ani X — mylą się z cyframi i z krzyżem. */
 const AP_TAXI_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J', 'K', 'L', 'M'];
 
+/* ------------------------------------------------------------------ */
+/*  Poziomy szczegółowości lotnisk (LOD)                               */
+/* ------------------------------------------------------------------ */
+/*
+ * SKĄD PROGI. Ekran 1080 px w pionie przy FOV 60° daje kąt na piksel
+ * 1,047 rad / 1080 = 9,70e-4 rad. Element znika poniżej 2 px, czyli poniżej
+ * 1,94e-3 rad. Dla bryły o wysokości S granica wypada na S / 1,94e-3 = 516 * S.
+ * Dla płaskiej nawierzchni o głębokości D oglądanej z wysokości h widać tylko
+ * jej skrót perspektywiczny D * h / R, więc granica to R = sqrt(516 * D * h);
+ * za h bierzemy 1500 m — typowy pułap przelotu w tej grze.
+ *
+ *   rękaw 4 m ................ 2,1 km      pojazd 2,5 m ............ 1,3 km
+ *   słupek ogrodzenia 2,6 m .. 1,3 km      lampa drogi koł. 1,2 m .. 0,6 km
+ *   znak drogi kołowania 1,5 m 0,8 km      samolot na stanowisku 9 m 4,6 km
+ *   hangar 18 m .............. 9,3 km      terminal 25 m ........... 12,9 km
+ *   droga kołowania D=25 m ... 4,4 km      płyta postojowa D=200 m . 12,4 km
+ *   parking D=60 m ........... 6,8 km      oznaczenia dróg D=1 m ... 0,6 km
+ *
+ * Najdalej widoczny szczegół to terminal (12,9 km) i płyta (12,4 km) — stąd
+ * PRÓG BLISKI 15 km, z zapasem na kamerę zewnętrzną i mniejsze FOV.
+ *
+ *   trzon wieży 50-75 m ...... 26-39 km    pole wzlotów D=1000 m ... 27,8 km
+ *   pas startowy D=2500 m .... 44 km
+ *
+ * Wszystko, co zostaje w warstwie średniej, schodzi poniżej 2 px najpóźniej
+ * przy 44 km, a mgła (FogExp2 0,000034) miesza na 45 km już 87 % barwy z niebem
+ * — stąd PRÓG DALEKI 45 km. Powyżej zostaje sama nawierzchnia pasa: z 45 km
+ * to kreska 29 px długa i 0,5 px szeroka, czyli dokładnie to, co widać naprawdę.
+ *
+ * Światła pasa i podejścia zostają do 45 km mimo rozmiaru pojedynczej lampy
+ * (3,2 m, geometrycznie 1,6 km): to źródła emisyjne, a cały ich układ ma 3,4 km
+ * długości i jest głównym punktem odniesienia na prostej do lądowania.
+ */
+/** Włączenie szczegółów bliskich [m]. */
+const LOD_NEAR_ON = 15000;
+/** Wyłączenie szczegółów bliskich [m] — 10 % dalej, to jest histereza. */
+const LOD_NEAR_OFF = 16500;
+/** Włączenie warstwy średniej [m]. */
+const LOD_MID_ON = 45000;
+/** Wyłączenie warstwy średniej [m]. */
+const LOD_MID_OFF = 49500;
+/** Co ile sekund przeliczamy poziomy. 4 Hz = 62 m drogi przy 900 km/h. */
+const LOD_INTERVAL = 0.25;
+/** Meshe lotniska widoczne także ze średniego dystansu (reszta tylko z bliska). */
+const LOD_MID_MESHES = new Set(['skirt', 'lights']);
+/** Mesh z dwiema warstwami w jednym buforze (patrz makeBatch). */
+const LOD_RANGED_MESH = 'buildings';
+/** Pas i słup celu są widoczne ZAWSZE — pas to jedyny element poziomu dalekiego. */
+const LOD_ALWAYS = /^(runway\d*|pillar)$/;
+/** Wspólne pule instancji lotniskowych — drobiazgi wyłącznie z bliska. */
+const LOD_PROP_KEYS = ['fence', 'vehicles', 'aircraft', 'taxiLights', 'taxiSigns'];
+
 /**
  * Scalanie geometrii w jedną siatkę. Własna, dziesięciolinijkowa wersja zamiast
  * BufferGeometryUtils: wszystkie nasze bryły są indeksowane i mają dokładnie
@@ -1108,9 +1209,18 @@ function mergeParts(list) {
  * Zbiornik brył do scalenia. `add` kopiuje wzorzec (unit box, walec…),
  * `addOwn` przejmuje geometrię zrobioną na miejscu (np. płytę z własnym UV).
  * `build` oddaje jeden mesh i zwalnia wszystkie części składowe.
+ *
+ * DWIE WARSTWY SZCZEGÓŁOWOŚCI. Bryły dodane między `beginMid()` a `endMid()`
+ * lądują na POCZĄTKU scalonego bufora indeksów, a ich łączna liczba indeksów
+ * zapisuje się w `mesh.userData.lodMidCount`. Dzięki temu ten sam mesh można
+ * narysować w całości z bliska i w wersji okrojonej ze średniego dystansu —
+ * samym `geometry.setDrawRange(0, lodMidCount)`, bez drugiego drawcalla,
+ * bez drugiej geometrii i bez przebudowy czegokolwiek w locie.
  */
 function makeBatch() {
-  const parts = [];
+  const partsNear = [];
+  const partsMid = [];
+  let target = partsNear;
   const mat = new THREE.Matrix4();
   const quat = new THREE.Quaternion();
   const pos = new THREE.Vector3();
@@ -1121,7 +1231,7 @@ function makeBatch() {
     quat.setFromAxisAngle(AP_AXIS_Y, ry || 0);
     scl.set(sx === undefined ? 1 : sx, sy === undefined ? 1 : sy, sz === undefined ? 1 : sz);
     geo.applyMatrix4(mat.compose(pos, quat, scl));
-    parts.push(geo);
+    target.push(geo);
   };
 
   return {
@@ -1131,16 +1241,32 @@ function makeBatch() {
     addOwn(geo, x, y, z, ry) {
       place(geo, x, y, z, ry, 1, 1, 1);
     },
+    /** Od tego miejsca bryły idą do warstwy widocznej też ze średniego dystansu. */
+    beginMid() {
+      target = partsMid;
+    },
+    endMid() {
+      target = partsNear;
+    },
     get count() {
-      return parts.length;
+      return partsNear.length + partsMid.length;
     },
     build(material, name) {
-      if (!parts.length) return null;
-      const geo = mergeParts(parts);
-      for (const g of parts) g.dispose();
-      parts.length = 0;
+      if (!partsNear.length && !partsMid.length) return null;
+      // warstwa „mid" idzie pierwsza — drawRange(0, n) obcina resztę
+      const all = partsMid.concat(partsNear);
+      let midCount = 0;
+      for (const g of partsMid) {
+        midCount += g.index ? g.index.count : g.attributes.position.count;
+      }
+      const geo = mergeParts(all);
+      for (const g of all) g.dispose();
+      partsNear.length = 0;
+      partsMid.length = 0;
+      target = partsNear;
       const mesh = new THREE.Mesh(geo, material);
       mesh.name = name;
+      mesh.userData.lodMidCount = midCount;
       return mesh;
     },
   };
@@ -1911,9 +2037,8 @@ function buildAirport(ap, shared, props) {
 
   /* ---------- 2. nawierzchnie pasów ---------- */
   frames.forEach((f, i) => {
-    const tex = makeRunwayTexture(f.r);
-    const mat = new THREE.MeshLambertMaterial({ map: tex });
-    const mesh = new THREE.Mesh(groundPlane(f.r.width, f.r.length), mat);
+    // materiał (i tekstura) wspólny dla wszystkich pasów o tej samej parze progów
+    const mesh = new THREE.Mesh(groundPlane(f.r.width, f.r.length), runwayMaterial(f.r, shared));
     mesh.position.set(f.cx, AP_Y_RUNWAY, f.cz);
     mesh.rotation.y = -f.dh;
     mesh.name = i === 0 ? 'runway' : `runway${i}`;
@@ -2450,8 +2575,16 @@ function buildAirport(ap, shared, props) {
   const towerH = 30 + 22 * sizeK;
   const cabR = 7 + 2.2 * sizeK;
   // trzon lekko zbieżny (dwa segmenty — jeden walec nie ma zbieżności w klonie)
+  //
+  // JEDYNY fragment zabudowy, który przeżywa średni dystans: z 15-45 km trzon
+  // ma 50-75 m wysokości, czyli 3-5 px na ekranie 1080p/60°, a kabina (9 m),
+  // okapy (1,6 m) i maszty (0,6 m średnicy) schodzą poniżej 2 px już przy
+  // 4,6 km. Trzon idzie więc do warstwy „mid" batcha budynków i rysuje się
+  // tym samym drawcallem, tylko krótszym drawRange.
+  bBuild.beginMid();
   bBuild.add(unitCyl, towerX, towerH * 0.3, towerZ, 0, cabR * 1.25, towerH * 0.6, cabR * 1.25);
   bBuild.add(unitCyl, towerX, towerH * 0.78, towerZ, 0, cabR * 0.95, towerH * 0.36, cabR * 0.95);
+  bBuild.endMid();
   // przeszklona kabina + okap
   bGlass.add(unitTube, towerX, towerH + 4.5, towerZ, 0, cabR * 2, 9, cabR * 2);
   bRoof.add(unitCyl, towerX, towerH + 9.6, towerZ, 0, cabR * 2.4, 1.6, cabR * 2.4);

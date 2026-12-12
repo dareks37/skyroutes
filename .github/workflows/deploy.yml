@@ -35,6 +35,10 @@ jobs:
     steps:
       - name: Pobranie kodu
         uses: actions/checkout@v7
+        with:
+          # Pełna historia i tagi — bez nich `git describe` w vite.config.js
+          # nie znajdzie wersji i gra pokaże datę zamiast numeru wydania.
+          fetch-depth: 0
 
       - name: Instalacja Node.js
         uses: actions/setup-node@v7

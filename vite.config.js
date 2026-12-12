@@ -22,6 +22,7 @@
  * `public/sw.js`, który liczy swoje ścieżki względem własnego położenia.
  */
 
+import { execSync } from 'node:child_process';
 import { defineConfig } from 'vite';
 
 /**
@@ -65,7 +66,24 @@ const base = znormalizujBase(process.env.PUBLIC_BASE);
  * (iOS robi to szczególnie uparcie), a bez widocznej wersji nie da się
  * odróżnić „poprawka nie działa" od „poprawka nie dotarła".
  */
-const BUILD_STAMP = new Date().toISOString().slice(0, 16).replace('T', ' ');
+function wersjaZGita() {
+  try {
+    // --tags: bierze też tagi lekkie; --always: gdy nie ma żadnego tagu, wraca
+    // skrót commita; --dirty: dopisek przy niezacommitowanych zmianach, żeby
+    // nie pomylić wydania z lokalną próbą.
+    const opis = execSync('git describe --tags --always --dirty', {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+      .toString()
+      .trim();
+    if (opis) return opis;
+  } catch (e) {
+    /* brak gita albo płytki klon — spadamy na datę */
+  }
+  return new Date().toISOString().slice(0, 16).replace('T', ' ');
+}
+
+const BUILD_STAMP = wersjaZGita();
 
 export default defineConfig({
   base,
