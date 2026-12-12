@@ -107,6 +107,46 @@ odwrócony kurs na ziemi, przedwczesne oderwanie i przechylony pas; nadzorca zna
 u agentów konflikt mgły między modułami, obcinanie pasa przy podejściu i zbyt rzadką
 siatkę terenu. Żadna strona nie wystarczy sama.
 
+## Czego oczekuje właściciel projektu
+
+Wymagania postawione wprost, w kolejności, w jakiej padły:
+
+- **Gra ma być 3D, nie 2D.** Mapa nie ma być płaska — mają być góry, woda, drzewa.
+- **Ma działać na komputerze i na telefonie.** Telefon nie jest dodatkiem: każda nowa
+  funkcja musi być obsługiwalna palcem. Jeśli coś dostaje klawisz, **w tym samym
+  commicie dostaje przycisk dotykowy** — ta pomyłka zdarzyła się już dwa razy
+  (pauza, przyspieszenie czasu) i za każdym razem wracała jako zgłoszenie.
+- **Realizm tam, gdzie go widać.** Prawdziwe lotniska z danych AIP, prawdziwe kursy
+  pasów, prawdziwa liczba pasów, zabudowa i drogi kołowania. Fikcja tylko tam,
+  gdzie realizm byłby nudny (skala odległości 1:3, przyspieszony rozbieg).
+- **Pracę wykonują subagenci, nadzorca sprawdza.** Nie pisz wszystkiego sam.
+  Zasady zlecania niżej — zakres jednego pliku, dowód liczbowy, zakaz commitowania.
+- **Nie blokuj ekranu właściciela.** Agenci idą w tle, tura wraca od razu z meldunkiem.
+- **Wydania po tagach**, nie po godzinach budowania.
+
+## Co jest do zrobienia
+
+Nic z tego nie jest zaczęte. Kolejność to propozycja, nie zobowiązanie —
+właściciel wybiera.
+
+**Rozgrywka**
+- paliwo i ładunek wpływające na osiągi (An-225 z pełnym ładunkiem nie wzbije się
+  z krótkiego pasa), zapisywane statystyki, oceny lądowań, ranking
+- ATC: tekstowe komunikaty wieży i ruch innych samolotów w powietrzu i na płycie
+- awarie: pożar silnika, zablokowane podwozie, zderzenie z ptakami
+- misje z ocenami: boczny wiatr, podejście we mgle do minimów, lot na jednym silniku
+
+**Zawartość**
+- więcej samolotów — architektura jest na to gotowa, maszyna to jeden wpis
+  z wymiarami i osiągami, model buduje się sam z brył. Kandydaci: Cessna 172
+  (inna liga — wolna, ląduje na trawie), myśliwiec, Boeing 747, DC-3
+- Łódź (dołoży 16 km do mapy na południe) i Szczecin (+45 km na zachód,
+  wymaga powiększenia świata)
+
+**Technika**
+- paczka to jeden chunk ~750 kB; podział na kawałki skróciłby pierwsze wejście
+- `CACHE_VERSION` w `public/sw.js` podbija się ręcznie — łatwo zapomnieć
+
 ## Wydawanie wersji — procedura obowiązkowa
 
 **`vite build` NIE JEST TESTEM.** Sprawdza składnię, nie wykonuje kodu. Brakujące pole
