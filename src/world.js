@@ -3566,6 +3566,12 @@ export function createWorld(scene, options) {
    * JEDEN komplet na całą mapę. Siedem portów ma więc siedem tekstur pasa
    * (każdy ma własne numery progów) i ani jednego materiału więcej. */
   const shared = {
+    /* Materiały nawierzchni pasów, po jednym na komplet numerów progów.
+     * BRAK TEJ LINII WYWRACAŁ CAŁĄ GRĘ: runwayMaterial() czyta
+     * `shared.runwayMats.get(...)` już przy pierwszym lotnisku, więc
+     * createWorld rzucał wyjątkiem, zanim menu zdążyło się wypełnić.
+     * `vite build` tego nie wykryje — kod musi się WYKONAĆ. */
+    runwayMats: new Map(),
     geoLightBox: new THREE.BoxGeometry(1, 1, 1),
     geoLightSphere: new THREE.SphereGeometry(1, 6, 4),
     geoWindsock: new THREE.ConeGeometry(3.2, 13, 8, 1, true),
