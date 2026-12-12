@@ -1021,6 +1021,9 @@ const AP_Y_PLAIN = 0.12;
 const AP_Y_APRON = 0.18;
 const AP_Y_TAXI = 0.24;
 const AP_Y_LINK = 0.27;
+/* Malowanie dróg kołowania (oś na zakrętach, holding point, litery) leży NAD
+ * obiema warstwami nawierzchni i POD pasem — inaczej znikałoby pod asfaltem. */
+const AP_Y_MARK = 0.295;
 const AP_Y_RUNWAY = 0.3;
 
 /* --- rozmiary powtarzalnych elementów ------------------------------- */
@@ -1035,6 +1038,26 @@ const AP_TAXI_TILE = 50;
 const AP_TAXI_WIDTH = 25;
 /** Odstęp łącznika od krawędzi pasa [m] — róg skośnego łącznika sięga dalej niż jego oś. */
 const AP_LINK_GAP = 13;
+/** Szerokość łącznika / drogi dojazdowej do stanowiska [m]. */
+const AP_LINK_WIDTH = 20;
+/** Szerokość drogi obwodowej płyty [m] — mija ją ciągnik, więc trochę szersza od łącznika. */
+const AP_LANE_WIDTH = 24;
+/**
+ * Promień łuku na zakręcie drogi kołowania [m]. Samolot nie skręca pod 90°
+ * w miejscu: koło przednie B737 ma kąt skrętu 78°, a baza 12,6 m, więc
+ * najmniejszy promień osi to ok. 20 m. Bierzemy 45 m — tyle, ile ma typowy
+ * łuk drogi kołowania kodu C, i tyle, żeby łuk był widoczny z powietrza.
+ */
+const AP_TURN_RADIUS = 45;
+/** Co ile metrów niebieska lampa krawędziowa. RZADZIEJ niż 150 m świateł pasa. */
+const AP_TAXI_LIGHT_STEP = 185;
+const AP_TAXI_LIGHT_COLOR = 0x2a6cff;
+/** Krok próbkowania osi trasy przy przycinaniu [m] — i zarazem margines cięcia. */
+const AP_ROUTE_STEP = 4;
+/** Długość wzoru „miejsce oczekiwania" wzdłuż drogi [m] (cztery poprzeczki). */
+const AP_HOLD_LENGTH = 6;
+/** Litery dróg kołowania. ICAO nie używa I, O ani X — mylą się z cyframi i z krzyżem. */
+const AP_TAXI_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J', 'K', 'L', 'M'];
 
 /**
  * Scalanie geometrii w jedną siatkę. Własna, dziesięciolinijkowa wersja zamiast
@@ -1232,6 +1255,291 @@ function makeTaxiwayTexture() {
   return tex;
 }
 
+/* --- atlas oznaczeń dróg kołowania ----------------------------------
+ * Wszystko, co MALOWANE i nie powtarza się kaflami, siedzi w JEDNEJ teksturze
+ * 4x4: miejsce oczekiwania, lico znaku drogowskazowego, szarość słupka i dwanaście
+ * liter dróg. Dzięki temu malowanie siedmiu lotnisk i wszystkie znaki na mapie
+ * dzielą jeden materiał — lotnisko rośnie o JEDEN drawcall, a nie o jeden na wzór. */
+const AP_MARK_COLS = 4;
+const AP_MARK_ROWS = 4;
+const AP_CELL_HOLD = 0; // poprzeczki miejsca oczekiwania
+const AP_CELL_SIGN = 1; // czerwone lico znaku
+const AP_CELL_POST = 2; // gładka szarość (słupek znaku, boki tablicy)
+const AP_CELL_LETTER = 4; // od tego kafla idą litery z AP_TAXI_LETTERS
+
+/**
+ * Jeden kafel atlasu na całą geometrię: UV 0..1 zostaje wciśnięte w kafel `cell`.
+ * Mały margines (half-texel) odcina sąsiednie kafle, żeby filtr nie zassał
+ * żółci litery na skraj poprzeczki.
+ */
+function uvCell(geo, cell) {
+  const col = cell % AP_MARK_COLS;
+  const row = Math.floor(cell / AP_MARK_COLS); // liczony od GÓRY obrazu
+  const inset = 0.012;
+  const uv = geo.attributes.uv;
+  for (let i = 0; i < uv.count; i++) {
+    const u = inset + uv.getX(i) * (1 - 2 * inset);
+    const v = inset + uv.getY(i) * (1 - 2 * inset);
+    // flipY tekstury: v = 0 to DOLNY wiersz obrazu, stąd (ROWS - 1 - row)
+    uv.setXY(i, (col + u) / AP_MARK_COLS, (AP_MARK_ROWS - 1 - row + v) / AP_MARK_ROWS);
+  }
+  uv.needsUpdate = true;
+  return geo;
+}
+
+/**
+ * Atlas malowania. Układ kafli (wiersze liczone od góry obrazu):
+ *   0: miejsce oczekiwania | lico znaku | szarość słupka | zapas
+ *   1-3: litery A B C D / E F G H / J K L M
+ *
+ * Litery są obrócone o 180°, bo kafel trafia na poziomy prostokąt ustawiony
+ * wzdłuż drogi: jego +Z (kierunek jazdy) to v = 0, czyli DÓŁ obrazu, a prawa
+ * ręka pilota to u = 0, czyli LEWA krawędź. Bez tego obrotu litera byłaby
+ * widziana do góry nogami i w lustrze.
+ */
+function makeTaxiMarkTexture() {
+  const CS = 128;
+  const cv = newCanvas(CS * AP_MARK_COLS, CS * AP_MARK_ROWS);
+  const g = cv.getContext('2d');
+  const yellow = '#e8c23a';
+  const at = (cell) => [(cell % AP_MARK_COLS) * CS, Math.floor(cell / AP_MARK_COLS) * CS];
+
+  // tło całego atlasu = asfalt drogi kołowania (kafle „zapasowe" też są asfaltem)
+  g.fillStyle = '#34383c';
+  g.fillRect(0, 0, cv.width, cv.height);
+
+  /* --- miejsce oczekiwania: dwie ciągłe (strona drogi) + dwie przerywane
+   *     (strona pasa). ICAO Annex 14, wzór A. Strona pasa to v = 0, czyli DÓŁ. --- */
+  {
+    const [ox, oy] = at(AP_CELL_HOLD);
+    g.fillStyle = yellow;
+    for (const fy of [0.3, 0.41]) g.fillRect(ox, oy + fy * CS, CS, 5);
+    for (const fy of [0.56, 0.67]) {
+      for (let x = 2; x < CS - 4; x += 26) g.fillRect(ox + x, oy + fy * CS, 16, 5);
+    }
+  }
+
+  /* --- lico znaku: czerwona tablica nakazu z białym napisem --- */
+  {
+    const [ox, oy] = at(AP_CELL_SIGN);
+    g.fillStyle = '#a81f17';
+    g.fillRect(ox, oy, CS, CS);
+    g.fillStyle = '#ffffff';
+    g.fillRect(ox + 6, oy + 6, CS - 12, 4);
+    g.fillRect(ox + 6, oy + CS - 10, CS - 12, 4);
+    g.fillRect(ox + 6, oy + 6, 4, CS - 12);
+    g.fillRect(ox + CS - 10, oy + 6, 4, CS - 12);
+    g.save();
+    g.translate(ox + CS / 2, oy + CS / 2);
+    g.fillStyle = '#ffffff';
+    g.font = 'bold 54px "Arial Narrow", Arial, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText('RWY', 0, 0);
+    g.restore();
+  }
+
+  /* --- gładka szarość na słupek i boki tablicy --- */
+  {
+    const [ox, oy] = at(AP_CELL_POST);
+    g.fillStyle = '#8c939b';
+    g.fillRect(ox, oy, CS, CS);
+  }
+
+  /* --- litery dróg: żółta na czarnym polu z żółtą obwódką --- */
+  AP_TAXI_LETTERS.forEach((ch, i) => {
+    const [ox, oy] = at(AP_CELL_LETTER + i);
+    g.fillStyle = '#121416';
+    g.fillRect(ox + 8, oy + 8, CS - 16, CS - 16);
+    g.fillStyle = yellow;
+    g.fillRect(ox + 8, oy + 8, CS - 16, 4);
+    g.fillRect(ox + 8, oy + CS - 12, CS - 16, 4);
+    g.fillRect(ox + 8, oy + 8, 4, CS - 16);
+    g.fillRect(ox + CS - 12, oy + 8, 4, CS - 16);
+    g.save();
+    g.translate(ox + CS / 2, oy + CS / 2);
+    g.rotate(Math.PI); // patrz opis nad funkcją
+    g.fillStyle = yellow;
+    g.font = 'bold 86px "Arial Narrow", Arial, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(ch, 0, 0);
+    g.restore();
+  });
+
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  return tex;
+}
+
+/**
+ * Znak przy drodze kołowania: tablica na dwóch nóżkach, ok. 4,5 m szeroka.
+ * Jedna geometria na CAŁĄ mapę (InstancedMesh), UV wpisane w atlas malowania,
+ * więc znak i malowanie dzielą materiał.
+ */
+function makeTaxiSignGeometry() {
+  const parts = [];
+  const put = (geo, cell, x, y, z) => {
+    uvCell(geo, cell);
+    parts.push(geo.translate(x, y, z));
+  };
+  put(new THREE.BoxGeometry(4.6, 1.7, 0.28), AP_CELL_SIGN, 0, 2.1, 0);
+  put(new THREE.BoxGeometry(0.22, 1.3, 0.22), AP_CELL_POST, -1.5, 0.65, 0);
+  put(new THREE.BoxGeometry(0.22, 1.3, 0.22), AP_CELL_POST, 1.5, 0.65, 0);
+  const geo = mergeParts(parts);
+  for (const g of parts) g.dispose();
+  return geo;
+}
+
+/* --- geometria tras kołowania --------------------------------------- */
+
+/** Długość łamanej [m]. */
+function polyLength(pts) {
+  let len = 0;
+  for (let i = 1; i < pts.length; i++) len += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].z - pts[i - 1].z);
+  return len;
+}
+
+/** Punkt i kierunek jazdy w odległości `dist` od początku łamanej. */
+function polyAt(pts, dist) {
+  let left = dist;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    const seg = Math.hypot(b.x - a.x, b.z - a.z);
+    if (seg <= 0.0001) continue;
+    if (left <= seg || i === pts.length - 1) {
+      const t = Math.min(1, left / seg);
+      return { x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t, dx: (b.x - a.x) / seg, dz: (b.z - a.z) / seg };
+    }
+    left -= seg;
+  }
+  return { x: pts[0].x, z: pts[0].z, dx: 0, dz: 1 };
+}
+
+/**
+ * Zaokrąglenie narożników łamanej łukiem o promieniu `radius`.
+ * Samolot nie obraca się w miejscu, więc każdy węzeł sieci dostaje łuk;
+ * styczna t = R / tan(θ/2) przy kącie wewnętrznym θ, przycięta do połowy
+ * krótszego ramienia, żeby dwa sąsiednie łuki nie wjechały na siebie.
+ */
+function roundCorners(pts, radius) {
+  if (pts.length < 3) return pts.slice();
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    const c = pts[i + 1];
+    const l1 = Math.hypot(a.x - b.x, a.z - b.z) || 1;
+    const l2 = Math.hypot(c.x - b.x, c.z - b.z) || 1;
+    const v1x = (a.x - b.x) / l1;
+    const v1z = (a.z - b.z) / l1;
+    const v2x = (c.x - b.x) / l2;
+    const v2z = (c.z - b.z) / l2;
+    const ang = Math.acos(THREE.MathUtils.clamp(v1x * v2x + v1z * v2z, -1, 1));
+    if (ang > Math.PI - 0.06 || ang < 0.06) {
+      out.push(b); // prosto albo zawrót — nie ma czego zaokrąglać
+      continue;
+    }
+    const tan = Math.tan(ang / 2);
+    const t = Math.min(radius / tan, l1 * 0.5, l2 * 0.5);
+    const r = t * tan;
+    let mx = v1x + v2x;
+    let mz = v1z + v2z;
+    const ml = Math.hypot(mx, mz) || 1;
+    mx /= ml;
+    mz /= ml;
+    const cx = b.x + (mx * r) / Math.sin(ang / 2);
+    const cz = b.z + (mz * r) / Math.sin(ang / 2);
+    const a1 = Math.atan2(b.z + v1z * t - cz, b.x + v1x * t - cx);
+    const a2 = Math.atan2(b.z + v2z * t - cz, b.x + v2x * t - cx);
+    let da = a2 - a1;
+    while (da > Math.PI) da -= 2 * Math.PI;
+    while (da < -Math.PI) da += 2 * Math.PI;
+    const n = Math.max(2, Math.ceil(Math.abs(da) / 0.3));
+    for (let k = 0; k <= n; k++) {
+      const an = a1 + (da * k) / n;
+      out.push({ x: cx + Math.cos(an) * r, z: cz + Math.sin(an) * r });
+    }
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
+/**
+ * Wstęga nawierzchni wzdłuż łamanej — JEDNA siatka na całą trasę z łukami.
+ * Narożniki są zaciosane (miter), więc sąsiednie odcinki ani się nie rozchodzą,
+ * ani nie zachodzą na siebie: dwie płaskie powierzchnie na tej samej wysokości
+ * to migotanie, a dziura w zakręcie to dziura w asfalcie.
+ * UV: u w poprzek, wyśrodkowane na 0,5 (tam tekstura ma żółtą oś), v wzdłuż.
+ */
+function ribbonGeo(pts, width, tile) {
+  const n = pts.length;
+  const hw = width / 2;
+  const uHalf = (tile ? width / tile : 1) / 2;
+  const pos = new Float32Array(n * 6);
+  const nor = new Float32Array(n * 6);
+  const uv = new Float32Array(n * 4);
+  const idx = new Uint16Array((n - 1) * 6);
+  let run = 0;
+
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    const a = pts[i > 0 ? i - 1 : 0];
+    const b = pts[i < n - 1 ? i + 1 : n - 1];
+    // kierunki obu ramion (na końcach łamanej oba są tym samym odcinkiem)
+    const l1 = Math.hypot(p.x - a.x, p.z - a.z) || 1;
+    const l2 = Math.hypot(b.x - p.x, b.z - p.z) || 1;
+    const d1x = i > 0 ? (p.x - a.x) / l1 : (b.x - p.x) / l2;
+    const d1z = i > 0 ? (p.z - a.z) / l1 : (b.z - p.z) / l2;
+    const d2x = i < n - 1 ? (b.x - p.x) / l2 : d1x;
+    const d2z = i < n - 1 ? (b.z - p.z) / l2 : d1z;
+    // normalna w bok: dla kierunku (dx, dz) jest to (dz, -dx)
+    let mx = d1z + d2z;
+    let mz = -(d1x + d2x);
+    const ml = Math.hypot(mx, mz) || 1;
+    mx /= ml;
+    mz /= ml;
+    // wydłużenie zaciosu: im ostrzejszy zakręt, tym dalej wychodzi róg
+    const off = hw / Math.max(0.4, mx * d1z - mz * d1x);
+    if (i > 0) run += l1;
+    const v = tile ? run / tile : run;
+
+    const o = i * 6;
+    pos[o] = p.x + mx * off;
+    pos[o + 1] = 0;
+    pos[o + 2] = p.z + mz * off;
+    pos[o + 3] = p.x - mx * off;
+    pos[o + 4] = 0;
+    pos[o + 5] = p.z - mz * off;
+    nor[o + 1] = 1;
+    nor[o + 4] = 1;
+    uv[i * 4] = 0.5 - uHalf;
+    uv[i * 4 + 1] = v;
+    uv[i * 4 + 2] = 0.5 + uHalf;
+    uv[i * 4 + 3] = v;
+
+    if (i < n - 1) {
+      const q = i * 6;
+      const k = i * 2;
+      idx[q] = k;
+      idx[q + 1] = k + 1;
+      idx[q + 2] = k + 2;
+      idx[q + 3] = k + 1;
+      idx[q + 4] = k + 3;
+      idx[q + 5] = k + 2;
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.setIndex(new THREE.BufferAttribute(idx, 1));
+  return geo;
+}
+
 /**
  * Nawierzchnia płyty postojowej z rysunkiem CZTERECH stanowisk: linia wprowadzająca,
  * poprzeczka zatrzymania, numer stanowiska i czerwona linia bezpieczeństwa.
@@ -1358,6 +1666,10 @@ function buildAirportProps(props, shared) {
   fill(new THREE.BoxGeometry(1, 1, 1), shared.matFence, props.fence, 'airportFence');
   fill(new THREE.BoxGeometry(1, 1, 1), shared.matVehicle, props.vehicles, 'airportVehicles');
   fill(makeParkedAircraftGeometry(), shared.matParked, props.aircraft, 'airportAircraft');
+  // niebieskie światła krawędziowe dróg kołowania i znaki przed pasem:
+  // dwa drawcalle na CAŁĄ mapę, nie dwa na lotnisko
+  fill(shared.geoLightBox, shared.matLights, props.taxiLights, 'taxiwayLights');
+  fill(makeTaxiSignGeometry(), shared.matTaxiMark, props.taxiSigns, 'taxiwaySigns');
   return meshes;
 }
 
@@ -1538,6 +1850,7 @@ function buildAirport(ap, shared, props) {
   const scrap = [unitBox, unitCyl, unitTube, unitArch];
 
   const bPave = makeBatch(); // drogi kołowania (tekstura z osią)
+  const bMark = makeBatch(); // malowanie dróg: holding pointy i litery (atlas)
   const bPlain = makeBatch(); // beton bez rysunku: parking, place przed hangarami
   const bBuild = makeBatch(); // ściany budynków
   const bGlass = makeBatch(); // przeszklenia
@@ -1608,50 +1921,327 @@ function buildAirport(ap, shared, props) {
   });
 
   /* ---------- 3. sieć dróg kołowania ---------- */
-  /* Równoległa droga wzdłuż pasa + łączniki pod kątem do progów i do płyty.
-   * Łączniki zatrzymują się tuż przy KRAWĘDZI pasa i nie wchodzą na niego:
-   * dwie nawierzchnie jedna na drugiej to migotanie (dzieli je 3 cm), a fizyka
-   * i tak zna wyłącznie wysokość terenu. Zapas AP_LINK_GAP bierze pod uwagę,
-   * że skośny łącznik jest szeroki i jego róg sięga dalej niż oś. Droga równoległa trzyma się wolnego odcinka
-   * osi, żeby nie przeciąć drugiego pasa startowego. */
-  const tA = Math.max(run[0] + 20, -L * 0.46);
-  const tB = Math.min(run[1] - 20, L * 0.46);
-  spanPave(bPave, px(tA, dTaxi), pz(tA, dTaxi), px(tB, dTaxi), pz(tB, dTaxi), AP_Y_TAXI, AP_TAXI_WIDTH, AP_TAXI_TILE);
+  /* PEŁNA SIEĆ, a nie zarys: od każdego stanowiska na płycie da się dojechać
+   * drogą obwodową płyty, drogą równoległą i łącznikiem do KAŻDEGO z czterech
+   * (na Okęciu) progów, ani razu nie wjeżdżając na nawierzchnię pasa.
+   *
+   * Jak to jest zrobione:
+   *   • trasa = łamana w układzie grupy; roundCorners() wstawia w każdy węzeł
+   *     łuk (samolot nie obraca się pod 90° w miejscu), ribbonGeo() robi z niej
+   *     JEDNĄ wstęgę asfaltu z żółtą osią pośrodku;
+   *   • addRoute() przycina trasę do kawałków omijających: prostokąty WSZYSTKICH
+   *     pasów (margines AP_LINK_GAP — róg nawierzchni zatrzymuje się 13 m przed
+   *     krawędzią pasa), zabudowę i granicę wypłaszczenia terenu. Dzięki temu
+   *     warunek „żadna droga nie nachodzi na pas" jest spełniony Z KONSTRUKCJI,
+   *     a nie z dobrze dobranych liczb;
+   *   • każdy koniec ucięty PASEM dostaje poprzeczny wzór miejsca oczekiwania
+   *     (dwie ciągłe + dwie przerywane) i czerwony znak obok drogi — także tam,
+   *     gdzie droga przechodzi NA DRUGĄ STRONĘ pasa (Okęcie: dojazd do 11/29
+   *     przecina 15/33, dokładnie jak w rzeczywistości — przejazd z holding
+   *     pointami po obu stronach, nawierzchnia pasa zostaje nieprzykryta);
+   *   • nawierzchnie idą do wspólnego bPave (0 nowych drawcalli), malowanie do
+   *     bMark (+1), światła i znaki do InstancedMesh WSPÓLNYCH dla całej mapy.
+   *
+   * Wszystkie odległości biorą się z szerokości/długości pasa i z `sizeK`. */
+  const dLane = dApron0 - 16; // oś drogi obwodowej płyty
+  const standS = (i) => -apronLen / 2 + (i + 0.5) * AP_STAND_WIDTH;
+  const wPoint = new THREE.Vector3();
 
-  // łączniki: dwa skośne na końcach drogi równoległej, dwa proste przy płycie
-  const links = [
-    [tA + 40, Math.min(tA + 190, tB)],
-    [tB - 40, Math.max(tB - 190, tA)],
-    [layoutS - apronLen * 0.42, layoutS - apronLen * 0.42],
-    [layoutS + apronLen * 0.42, layoutS + apronLen * 0.42],
-  ];
-  for (const [sTaxi, sRwy] of links) {
-    spanPave(
-      bPave,
-      px(sRwy, W / 2 + AP_LINK_GAP),
-      pz(sRwy, W / 2 + AP_LINK_GAP),
-      px(sTaxi, dTaxi + AP_TAXI_WIDTH / 2),
-      pz(sTaxi, dTaxi + AP_TAXI_WIDTH / 2),
-      AP_Y_LINK,
-      22,
-      AP_TAXI_TILE
+  /** Czy punkt leży na PŁASKIM rdzeniu terenu lotniska (dalej droga jedzie pod górę). */
+  const onFlat = (x, z) => {
+    wPoint.set(x, 0, z).applyMatrix4(grp.matrix);
+    return Math.abs(terrainHeight(wPoint.x, wPoint.z) - ap.elevation) < 0.5;
+  };
+
+  /** Odległość punktu od PROSTOKĄTA nawierzchni pasa (0 = na pasie). */
+  const runwayDist = (f, x, z) => {
+    const dx = x - f.cx;
+    const dz = z - f.cz;
+    const a = Math.abs(dx * f.fx + dz * f.fz) - f.r.length / 2;
+    const b = Math.abs(dx * f.ex + dz * f.ez) - f.r.width / 2;
+    return Math.hypot(Math.max(a, 0), Math.max(b, 0));
+  };
+
+  /** Pasmo zajęte przez zabudowę (płyta, terminal, hangary, wieża, parking). */
+  const builtHalfS = apronLen / 2 + 200 * sizeK;
+  const inBuilt = (x, z, hw) => {
+    const dx = x - F.cx;
+    const dz = z - F.cz;
+    const s = dx * F.fx + dz * F.fz;
+    const d = (dx * F.ex + dz * F.ez) * side;
+    return d + hw > dApron0 - 6 && d - hw < far + 20 && Math.abs(s - layoutS) < builtHalfS + hw;
+  };
+
+  /** 0 = wolno, 1 = pas startowy (tu stawiamy holding point), 2 = inna przeszkoda. */
+  const blockedAt = (x, z, hw, avoidBuilt) => {
+    for (const f of frames) if (runwayDist(f, x, z) <= hw + AP_LINK_GAP) return 1;
+    if (avoidBuilt && inBuilt(x, z, hw)) return 2;
+    return onFlat(x, z) ? 0 : 2;
+  };
+
+  // 'A' jest zarezerwowane dla drogi równoległej pasa głównego, reszta po kolei
+  let letterNo = 1;
+  const nextLetter = () => {
+    const i = letterNo % AP_TAXI_LETTERS.length;
+    letterNo++;
+    return i;
+  };
+
+  /** Malowanie: prostokąt z jednym kaflem atlasu, osią +Z wzdłuż jazdy. */
+  const markQuad = (x, z, ry, w, len, cell) => {
+    bMark.addOwn(uvCell(groundPlane(w, len), cell), x, AP_Y_MARK, z, ry);
+  };
+
+  /** Najmniejsza odległość punktu od nawierzchni któregokolwiek pasa. */
+  const nearestRunway = (x, z) => {
+    let m = Infinity;
+    for (const f of frames) m = Math.min(m, runwayDist(f, x, z));
+    return m;
+  };
+
+  /** Miejsce oczekiwania + znak przy drodze, zwrócone w stronę pasa. */
+  const holdPoint = (x, z, dx, dz, hw) => {
+    const ry = Math.atan2(dx, dz); // +Z kafla = kierunek jazdy na pas
+    markQuad(x - dx * AP_HOLD_LENGTH * 0.5, z - dz * AP_HOLD_LENGTH * 0.5, ry, hw * 2, AP_HOLD_LENGTH, AP_CELL_HOLD);
+    // Znak stoi przy poprzeczce, ale cofnięty i po TEJ stronie drogi, która jest
+    // dalej od pasa — przy łączniku skośnym „na wprost w bok" wypadłby bliżej
+    // krawędzi niż sama nawierzchnia, a tam nic stać nie może.
+    const bx = x - dx * (AP_HOLD_LENGTH + 8);
+    const bz = z - dz * (AP_HOLD_LENGTH + 8);
+    const off = hw + 8;
+    let sx = bx + dz * off;
+    let sz = bz - dx * off;
+    if (nearestRunway(sx, sz) < nearestRunway(bx - dz * off, bz + dx * off)) {
+      sx = bx - dz * off;
+      sz = bz + dx * off;
+    }
+    if (nearestRunway(sx, sz) < AP_LINK_GAP) return;
+    wPoint.set(sx, 0, sz).applyMatrix4(grp.matrix);
+    props.taxiSigns.push({
+      x: wPoint.x,
+      y: wPoint.y,
+      z: wPoint.z,
+      ry: grp.rotation.y + Math.atan2(-dx, -dz), // lico w stronę nadjeżdżającego
+    });
+  };
+
+  /** Gotowy kawałek trasy: nawierzchnia, światła krawędziowe, malowanie. */
+  const emitPiece = (pts, hold, width, y, letter) => {
+    const hw = width / 2;
+    bPave.addOwn(ribbonGeo(pts, width, AP_TAXI_TILE), 0, y, 0, 0);
+    const len = polyLength(pts);
+
+    // niebieskie światła krawędziowe — rzadziej niż białe światła pasa
+    const steps = Math.max(1, Math.round(len / AP_TAXI_LIGHT_STEP));
+    for (let i = 0; i <= steps; i++) {
+      const p = polyAt(pts, (i * len) / steps);
+      for (const sg of [-1, 1]) {
+        const lx = p.x + p.dz * sg * (hw + 4);
+        const lz = p.z - p.dx * sg * (hw + 4);
+        // lampa nie może stanąć bliżej pasa niż nawierzchnia, którą obrzeża
+        if (nearestRunway(lx, lz) < AP_LINK_GAP) continue;
+        wPoint.set(lx, 0, lz).applyMatrix4(grp.matrix);
+        props.taxiLights.push({
+          x: wPoint.x,
+          y: wPoint.y + 0.9,
+          z: wPoint.z,
+          sx: 2.6,
+          sy: 2.6,
+          sz: 2.6,
+          color: AP_TAXI_LIGHT_COLOR,
+        });
+      }
+    }
+
+    // litera drogi przy węźle (na początku kawałka, czytana w kierunku jazdy)
+    if (letter !== null && len > 130) {
+      const p = polyAt(pts, 40);
+      markQuad(p.x, p.z, Math.atan2(p.dx, p.dz), Math.min(width * 0.6, 13), Math.min(width * 0.6, 13), AP_CELL_LETTER + letter);
+    }
+
+    // miejsca oczekiwania na końcach uciętych pasem
+    if (hold[0]) {
+      const p = polyAt(pts, 0);
+      holdPoint(p.x, p.z, -p.dx, -p.dz, hw);
+    }
+    if (hold[1]) {
+      const p = polyAt(pts, len);
+      holdPoint(p.x, p.z, p.dx, p.dz, hw);
+    }
+  };
+
+  /**
+   * Trasa: zaokrągla narożniki, tnie na kawałki omijające pasy i przeszkody,
+   * a każdy kawałek oddaje do emitPiece. Zwraca liczbę zbudowanych kawałków.
+   */
+  const addRoute = (raw, opt) => {
+    const width = opt.width || AP_TAXI_WIDTH;
+    const hw = width / 2;
+    const avoidBuilt = opt.avoidBuilt !== false;
+    const y = opt.y === undefined ? AP_Y_LINK : opt.y;
+    const letter = opt.letter === undefined ? null : opt.letter;
+    const pts = roundCorners(raw, opt.radius || AP_TURN_RADIUS);
+
+    let cur = null;
+    let hold0 = false;
+    let built = 0;
+    const flush = (holdEnd) => {
+      if (cur && cur.length > 1 && polyLength(cur) > 14) {
+        emitPiece(cur, [hold0, holdEnd], width, y, letter);
+        built++;
+      }
+      cur = null;
+    };
+
+    let prev = pts[0];
+    let prevB = blockedAt(prev.x, prev.z, hw, avoidBuilt);
+    if (!prevB) cur = [prev];
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / AP_ROUTE_STEP));
+      for (let k = 1; k <= n; k++) {
+        const t = k / n;
+        const p = { x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t };
+        const bl = blockedAt(p.x, p.z, hw, avoidBuilt);
+        if (bl !== prevB) {
+          if (bl) {
+            if (cur) cur.push(prev);
+            flush(bl === 1);
+          } else {
+            cur = [p];
+            hold0 = prevB === 1;
+          }
+          prevB = bl;
+        } else if (!bl && k === n) {
+          cur.push(p);
+        }
+        prev = p;
+      }
+    }
+    flush(false);
+    return built;
+  };
+
+  /* --- 3a. droga równoległa wzdłuż KAŻDEGO pasa + łączniki do obu progów --- */
+  const pt = (f, s, d) => ({ x: rx(f, s, d), z: rz(f, s, d) });
+  const apronX = qx(0, (dApron0 + dApron1) / 2);
+  const apronZ = qz(0, (dApron0 + dApron1) / 2);
+
+  const nets = frames.map((f, i) => {
+    const dPar = f.r.width / 2 + 85; // oś drogi w bezpiecznej odległości od krawędzi
+    if (i === 0) return { f, sg: side, dPar };
+    // dla pozostałych pasów wybieramy stronę: najpierw tę z dłuższym wolnym
+    // odcinkiem, a przy remisie tę bliższą płyty (krótszy dojazd od stanowisk)
+    const score = (sg) => {
+      let ok = 0;
+      for (let k = 0; k <= 16; k++) {
+        const p = pt(f, f.r.length * (-0.48 + (0.96 * k) / 16), sg * dPar);
+        if (!blockedAt(p.x, p.z, AP_TAXI_WIDTH / 2, true)) ok++;
+      }
+      return ok;
+    };
+    const plus = score(1);
+    const minus = score(-1);
+    let sg;
+    if (plus !== minus) {
+      sg = plus > minus ? 1 : -1;
+    } else {
+      const a = pt(f, 0, dPar);
+      const b = pt(f, 0, -dPar);
+      sg = Math.hypot(a.x - apronX, a.z - apronZ) <= Math.hypot(b.x - apronX, b.z - apronZ) ? 1 : -1;
+    }
+    return { f, sg, dPar };
+  });
+
+  for (const net of nets) {
+    const { f, sg, dPar } = net;
+    const half = f.r.length * 0.48;
+    net.letter = net === nets[0] ? 0 : nextLetter();
+    addRoute([pt(f, -half, sg * dPar), pt(f, half, sg * dPar)], {
+      width: AP_TAXI_WIDTH,
+      y: AP_Y_TAXI,
+      letter: net.letter,
+    });
+    // łącznik do każdego z dwóch progów: dojazd po drodze równoległej, łuk,
+    // wjazd prostopadły zakończony przed krawędzią pasa (przycina blockedAt)
+    for (const t of [-1, 1]) {
+      addRoute(
+        [
+          pt(f, t * (f.r.length / 2 - 30) - t * (AP_TURN_RADIUS + 80), sg * dPar),
+          pt(f, t * (f.r.length / 2 - 30), sg * dPar),
+          pt(f, t * (f.r.length / 2 - 30), 0),
+        ],
+        { width: AP_LINK_WIDTH, letter: nextLetter() }
+      );
+    }
+  }
+
+  // dwa łączniki skośne (45°) na pas główny — szybkie zejście po lądowaniu
+  for (const t of [-1, 1]) {
+    const s0 = t * L * 0.16; // punkt wjazdu na pas
+    const s1 = s0 + t * dTaxi; // 45°: przesunięcie wzdłuż = odstęp w bok
+    addRoute(
+      [
+        { x: px(s1 + t * (AP_TURN_RADIUS + 80), dTaxi), z: pz(s1 + t * (AP_TURN_RADIUS + 80), dTaxi) },
+        { x: px(s1, dTaxi), z: pz(s1, dTaxi) },
+        { x: px(s0, 0), z: pz(s0, 0) },
+      ],
+      { width: AP_LINK_WIDTH, letter: nextLetter() }
     );
   }
 
-  // droga kołowania wzdłuż płyty (dojazd do stanowisk) i dwa wjazdy na nią
-  const dLane = dApron0 - 16;
-  spanPave(
-    bPave,
-    qx(-apronLen / 2 - 60, dLane),
-    qz(-apronLen / 2 - 60, dLane),
-    qx(apronLen / 2 + 60, dLane),
-    qz(apronLen / 2 + 60, dLane),
-    AP_Y_TAXI,
-    24,
-    AP_TAXI_TILE
+  /* --- 3b. dojazd od drogi równoległej pasa głównego do pozostałych pasów --- */
+  for (let i = 1; i < nets.length; i++) {
+    const { f, sg, dPar } = nets[i];
+    const half = f.r.length * 0.48;
+    let best = null;
+    for (const t of [-1, 1]) {
+      const p = pt(f, t * half, sg * dPar);
+      const s = THREE.MathUtils.clamp((p.x - F.cx) * F.fx + (p.z - F.cz) * F.fz, -L * 0.48, L * 0.48);
+      const dist = Math.hypot(px(s, dTaxi) - p.x, pz(s, dTaxi) - p.z);
+      if (!best || dist < best.dist) best = { p, s, dist };
+    }
+    if (!best || best.dist < 30) continue;
+    const dir = best.s < layoutS ? 1 : -1; // dojazd od strony zabudowy
+    addRoute(
+      [
+        { x: px(best.s + dir * (AP_TURN_RADIUS + 90), dTaxi), z: pz(best.s + dir * (AP_TURN_RADIUS + 90), dTaxi) },
+        { x: px(best.s, dTaxi), z: pz(best.s, dTaxi) },
+        best.p,
+      ],
+      { width: AP_LINK_WIDTH, letter: nextLetter() }
+    );
+  }
+
+  /* --- 3c. płyta: droga obwodowa, wyjazdy do drogi równoległej, wyjazdy ze stanowisk --- */
+  addRoute(
+    [
+      { x: qx(-apronLen / 2 - 70, dLane), z: qz(-apronLen / 2 - 70, dLane) },
+      { x: qx(apronLen / 2 + 70, dLane), z: qz(apronLen / 2 + 70, dLane) },
+    ],
+    { width: AP_LANE_WIDTH, y: AP_Y_TAXI, avoidBuilt: false, letter: nextLetter() }
   );
-  for (const s of [-apronLen * 0.42, apronLen * 0.42]) {
-    spanPave(bPave, qx(s, dTaxi), qz(s, dTaxi), qx(s, dLane), qz(s, dLane), AP_Y_LINK, 22, AP_TAXI_TILE);
+  for (const sgn of [-1, 1]) {
+    const s = sgn * apronLen * 0.42;
+    addRoute(
+      [
+        { x: qx(s, dLane + 8), z: qz(s, dLane + 8) },
+        { x: qx(s, dTaxi), z: qz(s, dTaxi) },
+        { x: qx(s + sgn * (AP_TURN_RADIUS + 100), dTaxi), z: qz(s + sgn * (AP_TURN_RADIUS + 100), dTaxi) },
+      ],
+      { width: AP_LINK_WIDTH, avoidBuilt: false, letter: nextLetter() }
+    );
+  }
+  // wyjazd z każdego stanowiska: od nosa samolotu do drogi obwodowej
+  for (let i = 0; i < stands; i++) {
+    addRoute(
+      [
+        { x: qx(standS(i), dApron0 + 2), z: qz(standS(i), dApron0 + 2) },
+        { x: qx(standS(i), dLane - 2), z: qz(standS(i), dLane - 2) },
+      ],
+      { width: AP_LINK_WIDTH - 2, avoidBuilt: false }
+    );
   }
 
   /* ---------- 4. płyta postojowa ---------- */
@@ -1774,8 +2364,7 @@ function buildAirport(ap, shared, props) {
 
   /* --- rękawy: od terminalu do stanowisk --- */
   const bridgeCount = Math.min(stands, Math.max(2, Math.round(stands * 0.75)));
-  const standS = (i) => -apronLen / 2 + (i + 0.5) * AP_STAND_WIDTH;
-  const dNose = dApron1 - 34; // gdzie zatrzymuje się nos samolotu
+  const dNose = dApron1 - 34; // gdzie zatrzymuje się nos samolotu (standS — patrz sekcja 3)
   for (let i = 0; i < bridgeCount; i++) {
     const s0 = standS(i);
     const s1 = s0 + (i % 2 === 0 ? 7 : -7); // lekki wachlarz, jak na prawdziwej płycie
@@ -2102,6 +2691,7 @@ function buildAirport(ap, shared, props) {
   /* ---------- 13. scalone meshe (jeden drawcall na materiał) ---------- */
   const merged = [
     bPave.build(shared.matTaxiway, 'pavementTaxi'),
+    bMark.build(shared.matTaxiMark, 'taxiMarks'),
     bPlain.build(shared.matConcrete, 'pavementPlain'),
     bBuild.build(shared.matBuilding, 'buildings'),
     bGlass.build(shared.matGlass, 'glass'),
@@ -2772,6 +3362,9 @@ export function createWorld(scene, options) {
     matSkirt: new THREE.MeshLambertMaterial({ color: 0x3f5533 }),
     matConcrete: new THREE.MeshLambertMaterial({ color: 0x55595d }),
     matTaxiway: new THREE.MeshLambertMaterial({ map: makeTaxiwayTexture() }),
+    // jeden atlas na malowanie dróg kołowania I na znaki — wspólny materiał
+    // znaczy: malowanie lotniska to +1 drawcall, a znaki z całej mapy +1
+    matTaxiMark: new THREE.MeshLambertMaterial({ map: makeTaxiMarkTexture() }),
     matApron: new THREE.MeshLambertMaterial({ map: makeApronTexture() }),
     matBuilding: new THREE.MeshLambertMaterial({ color: 0xc9ced6, flatShading: true }),
     matRoof: new THREE.MeshLambertMaterial({ color: 0x7b838d, flatShading: true }),
@@ -2795,7 +3388,7 @@ export function createWorld(scene, options) {
    * InstancedMesh — 3 drawcalle na całą mapę zamiast 3 na lotnisko. */
   const pillars = new Map();
   const windsocks = []; // podręczna lista — żeby nie szukać po nazwie co klatkę
-  const apProps = { fence: [], vehicles: [], aircraft: [] };
+  const apProps = { fence: [], vehicles: [], aircraft: [], taxiLights: [], taxiSigns: [] };
   for (const ap of AIRPORTS) {
     const built = buildAirport(ap, shared, apProps);
     root.add(built.group);
