@@ -23,6 +23,7 @@ import { createAudio } from './audio.js';
 import { createApproach } from './approach.js';
 import { createWeather, WEATHER_PRESET_LIST } from './weather.js';
 import { createVfx } from './vfx.js';
+import { createUrban } from './urban.js';
 import { createInstruments } from './instruments.js';
 import { createPwa } from './pwa.js';
 import { createCheatsheet } from './cheatsheet.js';
@@ -393,8 +394,16 @@ const world = createWorld(scene, { quality: isTouchDevice ? 'low' : 'high' });
 const weather = createSafe('weather.js', () => createWeather(scene, world), WEATHER_STUB);
 
 /* Efekty wizualne i asystent podejścia też dokładają obiekty do sceny. */
+
+/** Atrapa zabudowy — zgodna z API createUrban(). */
+const URBAN_STUB = {
+  group: null, cities: [],
+  update() {}, setNight() {}, setQuality() {}, dispose() {}, stats: () => ({}),
+};
 const vfx = createSafe('vfx.js', () => createVfx(scene), VFX_STUB);
 vfx.setQuality(isTouchDevice ? 'low' : 'high'); // na telefonie najdroższe efekty odpadają
+const urban = createSafe('urban.js', () => createUrban(scene), URBAN_STUB);
+urban.setQuality(isTouchDevice ? 'low' : 'high'); // miasta też mają tryb oszczędny
 
 const approach = createSafe('approach.js', () => createApproach(scene), APPROACH_STUB);
 
@@ -1535,6 +1544,9 @@ function frame(now) {
      świata samolotu) i PO rig.update (wstęgi obracane do aktualnej kamery).
      dtReal, bo efekty mają płynąć w tempie obrazu; w pauzie zamarzają. --- */
   vfx.update(gameState === 'paused' ? 0 : dtReal, flight, camera);
+  // Zabudowa doczytuje się wokół KAMERY, nie wokół samolotu — w widoku
+  // z wieży czy z orbity gracz patrzy gdzie indziej, niż leci.
+  urban.update(gameState === 'paused' ? 0 : dtReal, camera.position);
 
   /* --- świat: w pauzie stoi, poza lotem płynie zwykłym tempem --- */
   const dtWorld = gameState === 'flying' ? dtSim : gameState === 'paused' ? 0 : dtReal;
@@ -1549,6 +1561,7 @@ function frame(now) {
   // Reflektory lądowania i halo świateł zapalają się po zmierzchu.
   // Wywołanie jest tanie (przypisanie flagi), więc może być co klatkę.
   vfx.setNight(weather.nightFactor > 0.5);
+  urban.setNight(weather.nightFactor > 0.5);
 
   /* --- stan gry i HUD --- */
   if (flight) {
@@ -1680,6 +1693,7 @@ window.skyRoutes = {
   weather,
   approach,
   vfx,
+  urban,
   inst,
   pwa,
 };
